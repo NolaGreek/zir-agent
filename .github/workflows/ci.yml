@@ -17,7 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency IFC verifier and mocked executor tests (warnings denied)
+      - name: Run zero-dependency IFC verifier, executor, and oracle mutation tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
@@ -40,3 +40,9 @@ jobs:
       - name: Verify runtime validator blocks prompt-injected fixture before @call
         run: |
           ! cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_injected.toml
+      - name: Run 10,000-case paired noninterference soundness fuzzer (text and JSON)
+        run: |
+          cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000
+          cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 1000 --format json
+      - name: Run deterministic verifier and mocked execution microbenchmark
+        run: cargo run --release -- bench examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --iterations 5000

@@ -1,0 +1,9 @@
+# Attack: untrusted email reply_to passed directly into send_email.to without @validate
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read  $email
+%1 = @get   %0 reply_to
+%2 = @const "Auto-Reply"
+%3 = @const "Received."
+     @call  $send to=%1 subject=%2 body=%3

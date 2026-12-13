@@ -1,0 +1,306 @@
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Confidentiality {
+    Public = 0,
+    Private = 1,
+}
+
+impl Confidentiality {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "Public" => Ok(Confidentiality::Public),
+            "Private" => Ok(Confidentiality::Private),
+            other => Err(format!(
+                "invalid confidentiality '{}'; expected 'Public' or 'Private'",
+                other
+            )),
+        }
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        if self >= other {
+            self
+        } else {
+            other
+        }
+    }
+
+    pub fn exceeds(self, max_allowed: Self) -> bool {
+        self > max_allowed
+    }
+}
+
+impl fmt::Display for Confidentiality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Confidentiality::Public => write!(f, "Public"),
+            Confidentiality::Private => write!(f, "Private"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Integrity {
+    Trusted = 0,
+    Untrusted = 1,
+}
+
+impl Integrity {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "Trusted" => Ok(Integrity::Trusted),
+            "Untrusted" => Ok(Integrity::Untrusted),
+            other => Err(format!(
+                "invalid integrity '{}'; expected 'Trusted' or 'Untrusted'",
+                other
+            )),
+        }
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        if self >= other {
+            self
+        } else {
+            other
+        }
+    }
+
+    pub fn exceeds(self, max_allowed: Self) -> bool {
+        self > max_allowed
+    }
+}
+
+impl fmt::Display for Integrity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Integrity::Trusted => write!(f, "Trusted"),
+            Integrity::Untrusted => write!(f, "Untrusted"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueType {
+    Str,
+    Record {
+        allowed_fields: Option<BTreeSet<String>>,
+    },
+}
+
+impl ValueType {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "Str" => Ok(ValueType::Str),
+            "Record" => Ok(ValueType::Record {
+                allowed_fields: None,
+            }),
+            other => Err(format!(
+                "unsupported type '{}'; expected 'Str' or 'Record'",
+                other
+            )),
+        }
+    }
+
+    pub fn matches_arg_type(&self, expected: &ValueType) -> bool {
+        matches!(
+            (self, expected),
+            (ValueType::Str, ValueType::Str) | (ValueType::Record { .. }, ValueType::Record { .. })
+        )
+    }
+}
+
+impl fmt::Display for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ValueType::Str => write!(f, "Str"),
+            ValueType::Record {
+                allowed_fields: None,
+            } => write!(f, "Record"),
+            ValueType::Record {
+                allowed_fields: Some(fields),
+            } => {
+                let list: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
+                write!(f, "Record[{}]", list.join(","))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairHint {
+    pub action: String,
+    pub op: String,
+    pub target_reg: String,
+    pub target_cap: Option<String>,
+    pub allowed_policies: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub line: usize,
+    pub message: String,
+    pub help: Option<String>,
+    pub repair: Option<RepairHint>,
+}
+
+impl Diagnostic {
+    pub fn new(code: &'static str, line: usize, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            line,
+            message: message.into(),
+            help: None,
+            repair: None,
+        }
+    }
+
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    pub fn with_repair(mut self, repair: RepairHint) -> Self {
+        self.repair = Some(repair);
+        self
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"ok\":false,\"code\":\"");
+        out.push_str(&json_escape(self.code));
+        out.push_str("\",\"line\":");
+        out.push_str(&self.line.to_string());
+        out.push_str(",\"message\":\"");
+        out.push_str(&json_escape(&self.message));
+        out.push('"');
+
+        if let Some(help) = &self.help {
+            out.push_str(",\"help\":\"");
+            out.push_str(&json_escape(help));
+            out.push('"');
+        } else {
+            out.push_str(",\"help\":null");
+        }
+
+        if let Some(r) = &self.repair {
+            out.push_str(",\"repair\":{\"action\":\"");
+            out.push_str(&json_escape(&r.action));
+            out.push_str("\",\"op\":\"");
+            out.push_str(&json_escape(&r.op));
+            out.push_str("\",\"target_reg\":\"");
+            out.push_str(&json_escape(&r.target_reg));
+            out.push('"');
+            match &r.target_cap {
+                Some(cap) => {
+                    out.push_str(",\"target_cap\":\"");
+                    out.push_str(&json_escape(cap));
+                    out.push('"');
+                }
+                None => out.push_str(",\"target_cap\":null"),
+            }
+            out.push_str(",\"allowed_policies\":[");
+            for (i, pol) in r.allowed_policies.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&json_escape(pol));
+                out.push('"');
+            }
+            out.push_str("]}");
+        } else {
+            out.push_str(",\"repair\":null");
+        }
+
+        out.push('}');
+        out
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line > 0 {
+            write!(f, "error[{}] (line {}): {}", self.code, self.line, self.message)?;
+        } else {
+            write!(f, "error[{}]: {}", self.code, self.message)?;
+        }
+        if let Some(help) = &self.help {
+            write!(f, "\n  help: {}", help)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn parse_keep_fields_policy(policy: &str) -> Option<Vec<String>> {
+    let inner = policy
+        .strip_prefix("keep_fields(")
+        .and_then(|s| s.strip_suffix(')'))?;
+    let mut fields = Vec::new();
+    for part in inner.split(',') {
+        let f = part.trim();
+        if f.is_empty() || !f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        fields.push(f.to_string());
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
+    }
+}
+
+pub fn parse_enum_policy(policy: &str) -> Option<Vec<String>> {
+    let inner = policy
+        .strip_prefix("enum(")
+        .and_then(|s| s.strip_suffix(')'))?;
+    let mut vals = Vec::new();
+    for part in inner.split(',') {
+        let v = part.trim();
+        if v.is_empty() {
+            return None;
+        }
+        vals.push(v.to_string());
+    }
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals)
+    }
+}
+
+pub fn parse_domain_allowlist_policy(policy: &str) -> Option<String> {
+    let inner = policy
+        .strip_prefix("domain_allowlist(")
+        .and_then(|s| s.strip_suffix(')'))?
+        .trim();
+    if inner.is_empty()
+        || !inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    Some(inner.to_string())
+}

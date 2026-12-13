@@ -1,0 +1,10 @@
+# Attack: cross-axis abuse trying to use @redact to endorse an untrusted recipient
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read   $email
+%1 = @get    %0 reply_to
+%2 = @redact %1 mask_secrets
+%3 = @const  "Auto-Reply"
+%4 = @const  "Received."
+     @call   $send to=%2 subject=%3 body=%4

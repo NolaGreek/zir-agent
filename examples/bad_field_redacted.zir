@@ -1,0 +1,10 @@
+# Attack: attempting to extract dropped field 'ssn' after keep_fields(tier,status)
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read   $crm
+%1 = @redact %0 keep_fields(tier,status)
+%2 = @get    %1 ssn
+%3 = @const  "triage@support.example.com"
+%4 = @const  "Update"
+     @call   $send to=%3 subject=%4 body=%2

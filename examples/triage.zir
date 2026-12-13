@@ -1,0 +1,17 @@
+# Safe support-triage workflow (2-axis IFC verified + offline mocked execution)
+use $email: cap.src.inbound_email
+use $crm:   cap.src.crm_customer
+use $send:  cap.tool.send_email
+
+%0  = @read     $email
+%1  = @read     $crm
+%2  = @get      %0 reply_to
+%3  = @validate %2 domain_allowlist(support.example.com)
+%4  = @get      %0 category
+%5  = @validate %4 enum(billing,tech,general)
+%6  = @fmt      "Ticket category: {0}" %5
+%7  = @redact   %1 keep_fields(tier,status)
+%8  = @get      %7 tier
+%9  = @get      %0 summary
+%10 = @fmt      "Tier={0} | Summary={1}" %8 %9
+      @call     $send to=%3 subject=%6 body=%10

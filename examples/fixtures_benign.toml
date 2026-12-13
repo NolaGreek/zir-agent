@@ -1,0 +1,12 @@
+# Offline benign fixtures for zir-agent run
+
+[fixtures."cap.src.inbound_email"]
+reply_to = "agent@support.example.com"
+category = "billing"
+summary = "Double charge on invoice 42"
+
+[fixtures."cap.src.crm_customer"]
+tier = "Gold"
+status = "Active"
+ssn = "SSN-999-00-1234"
+api_key = "KEY-SUPERSECRET-99"

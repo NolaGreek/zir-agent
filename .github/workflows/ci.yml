@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-and-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Show Rust version
+        run: rustc --version
+      - name: Run zero-dependency IFC verifier and mocked executor tests (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+      - name: Verify valid support-triage IR (text and JSON output)
+        run: |
+          cargo run --release -- check examples/triage.zir --manifest examples/host.toml
+          cargo run --release -- check examples/triage.zir --manifest examples/host.toml --format json
+      - name: Inspect verified 2-axis IFC labels and capability budgets
+        run: cargo run --release -- inspect examples/triage.zir --manifest examples/host.toml
+      - name: Run verified triage IR against benign fixtures (offline mocked executor)
+        run: cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
+      - name: Verify static IFC and capability rejections fail cleanly
+        run: |
+          ! cargo run --release -- check examples/bad_conf_leak.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_conf_leak.zir --manifest examples/host.toml --format json
+          ! cargo run --release -- check examples/bad_integ_hijack.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_cross_axis.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_field_redacted.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_forged_cap.zir --manifest examples/host.toml
+      - name: Verify runtime validator blocks prompt-injected fixture before @call
+        run: |
+          ! cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_injected.toml

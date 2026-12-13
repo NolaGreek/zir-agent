@@ -1,5 +1,6 @@
 use crate::exec::execute_mock;
-use crate::manifest::parse_fixtures;
+use crate::fuzz::{run_bench, run_fuzz};
+use crate::manifest::{parse_fixtures, parse_manifest};
 use crate::types::{json_escape, Diagnostic};
 use crate::verify_source;
 use std::env;
@@ -14,9 +15,12 @@ enum OutputFormat {
 
 struct CliArgs {
     cmd: String,
-    ir_path: String,
+    ir_path: Option<String>,
     manifest_path: String,
     fixtures_path: Option<String>,
+    seed: u64,
+    cases: usize,
+    iterations: usize,
     format: OutputFormat,
 }
 
@@ -25,20 +29,25 @@ fn usage() {
     eprintln!("  zir-agent check <pipeline.zir> --manifest <host.toml> [--format text|json]");
     eprintln!("  zir-agent inspect <pipeline.zir> --manifest <host.toml> [--format text|json]");
     eprintln!("  zir-agent run <pipeline.zir> --manifest <host.toml> --fixtures <fixtures.toml> [--format text|json]");
+    eprintln!("  zir-agent fuzz --manifest <host.toml> [--seed <u64>] [--cases <n>] [--format text|json]");
+    eprintln!("  zir-agent bench <pipeline.zir> --manifest <host.toml> [--fixtures <fixtures.toml>] [--iterations <n>] [--format text|json]");
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if args.len() < 2 {
-        return Err("missing subcommand (expected 'check', 'inspect', or 'run')".to_string());
+        return Err("missing subcommand (expected 'check', 'inspect', 'run', 'fuzz', or 'bench')".to_string());
     }
     let cmd = args[1].clone();
-    if cmd != "check" && cmd != "inspect" && cmd != "run" {
+    if !matches!(cmd.as_str(), "check" | "inspect" | "run" | "fuzz" | "bench") {
         return Err(format!("unknown subcommand '{}'", cmd));
     }
 
     let mut ir_path: Option<String> = None;
     let mut manifest_path: Option<String> = None;
     let mut fixtures_path: Option<String> = None;
+    let mut seed: u64 = 42;
+    let mut cases: usize = 10_000;
+    let mut iterations: usize = 5_000;
     let mut format = OutputFormat::Text;
 
     let mut i = 2;
@@ -60,6 +69,42 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             fixtures_path = Some(args[i].clone());
         } else if let Some(val) = a.strip_prefix("--fixtures=") {
             fixtures_path = Some(val.to_string());
+        } else if a == "--seed" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected integer after --seed".to_string());
+            }
+            seed = args[i]
+                .parse()
+                .map_err(|_| format!("invalid --seed '{}'", args[i]))?;
+        } else if let Some(val) = a.strip_prefix("--seed=") {
+            seed = val
+                .parse()
+                .map_err(|_| format!("invalid --seed '{}'", val))?;
+        } else if a == "--cases" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected positive integer after --cases".to_string());
+            }
+            cases = args[i]
+                .parse()
+                .map_err(|_| format!("invalid --cases '{}'", args[i]))?;
+        } else if let Some(val) = a.strip_prefix("--cases=") {
+            cases = val
+                .parse()
+                .map_err(|_| format!("invalid --cases '{}'", val))?;
+        } else if a == "--iterations" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected positive integer after --iterations".to_string());
+            }
+            iterations = args[i]
+                .parse()
+                .map_err(|_| format!("invalid --iterations '{}'", args[i]))?;
+        } else if let Some(val) = a.strip_prefix("--iterations=") {
+            iterations = val
+                .parse()
+                .map_err(|_| format!("invalid --iterations '{}'", val))?;
         } else if a == "--format" {
             i += 1;
             if i >= args.len() {
@@ -86,20 +131,31 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         i += 1;
     }
 
-    let ir = ir_path.ok_or_else(|| "missing <pipeline.zir> file path".to_string())?;
     let manifest = manifest_path.ok_or_else(|| {
         "missing required --manifest <host.toml> (default-deny: host capability manifest is mandatory)"
             .to_string()
     })?;
+    if cmd != "fuzz" && ir_path.is_none() {
+        return Err("missing <pipeline.zir> file path".to_string());
+    }
     if cmd == "run" && fixtures_path.is_none() {
         return Err("missing required --fixtures <fixtures.toml> for 'run' subcommand".to_string());
+    }
+    if cmd == "fuzz" && cases == 0 {
+        return Err("--cases must be greater than 0".to_string());
+    }
+    if cmd == "bench" && iterations == 0 {
+        return Err("--iterations must be greater than 0".to_string());
     }
 
     Ok(CliArgs {
         cmd,
-        ir_path: ir,
+        ir_path,
         manifest_path: manifest,
         fixtures_path,
+        seed,
+        cases,
+        iterations,
         format,
     })
 }
@@ -130,13 +186,118 @@ pub fn run() {
             process::exit(1);
         }
     };
-    let ir_src = match fs::read_to_string(&cli.ir_path) {
+
+    if cli.cmd == "fuzz" {
+        let manifest = match parse_manifest(&manifest_src) {
+            Ok(m) => m,
+            Err(diag) => emit_error_and_exit(&diag, cli.format),
+        };
+        let report = run_fuzz(&manifest, cli.seed, cli.cases);
+        match cli.format {
+            OutputFormat::Text => {
+                println!(
+                    "=== Paired Noninterference Soundness Fuzzer (seed={}, cases={}) ===",
+                    report.seed, report.total_cases
+                );
+                println!(
+                    "  Static passed:            {} ({:.1}%)",
+                    report.static_passed,
+                    (report.static_passed as f64) * 100.0 / (report.total_cases.max(1) as f64)
+                );
+                println!("    - Verified exec OK:     {}", report.verified_exec_ok);
+                println!("    - Halted identically:   {}", report.verified_exec_halted);
+                println!("    - Strict no-@redact:    {}", report.strict_no_redact_checked);
+                println!("  Static rejected:          {}", report.static_rejected);
+                for (code, count) in &report.rejections_by_code {
+                    println!("    - {:<20} {}", code, count);
+                }
+                println!(
+                    "  Elapsed:                  {:.2} ms ({:.0} cases/sec)",
+                    report.elapsed_ms,
+                    report.checks_per_sec()
+                );
+                if let Some(ce) = &report.counterexample {
+                    eprintln!(
+                        "COUNTEREXAMPLE [{}] on case #{}: {}",
+                        ce.check_kind, ce.case_index, ce.detail
+                    );
+                    eprintln!("--- Minimal Counterexample IR ---\n{}", ce.program);
+                    process::exit(1);
+                } else {
+                    println!("OK: 0 soundness counterexamples across {} randomized programs", report.total_cases);
+                }
+            }
+            OutputFormat::Json => {
+                println!("{}", report.to_json());
+                if report.counterexample.is_some() {
+                    process::exit(1);
+                }
+            }
+        }
+        return;
+    }
+
+    let ir_path = cli.ir_path.as_ref().unwrap();
+    let ir_src = match fs::read_to_string(ir_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: failed to read IR '{}': {}", cli.ir_path, e);
+            eprintln!("error: failed to read IR '{}': {}", ir_path, e);
             process::exit(1);
         }
     };
+
+    if cli.cmd == "bench" {
+        let manifest = match parse_manifest(&manifest_src) {
+            Ok(m) => m,
+            Err(diag) => emit_error_and_exit(&diag, cli.format),
+        };
+        let fixtures = match &cli.fixtures_path {
+            Some(fp) => {
+                let fsrc = match fs::read_to_string(fp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read fixtures '{}': {}", fp, e);
+                        process::exit(1);
+                    }
+                };
+                match parse_fixtures(&fsrc) {
+                    Ok(f) => Some(f),
+                    Err(diag) => emit_error_and_exit(&diag, cli.format),
+                }
+            }
+            None => None,
+        };
+        let report = match run_bench(&ir_src, &manifest, fixtures.as_ref(), cli.iterations) {
+            Ok(r) => r,
+            Err(diag) => emit_error_and_exit(&diag, cli.format),
+        };
+        match cli.format {
+            OutputFormat::Text => {
+                println!(
+                    "=== zir-agent Microbenchmark ({} iterations on {}) ===",
+                    report.iterations, ir_path
+                );
+                println!(
+                    "  parse + verify:           {:.2} us/op ({:.0} checks/sec, {:.2} ms total)",
+                    report.verify_us_per_op, report.verify_ops_per_sec, report.verify_elapsed_ms
+                );
+                if let (Some(ms), Some(us), Some(ops)) = (
+                    report.end_to_end_elapsed_ms,
+                    report.end_to_end_us_per_op,
+                    report.end_to_end_ops_per_sec,
+                ) {
+                    println!(
+                        "  parse + verify + mock:    {:.2} us/op ({:.0} runs/sec, {:.2} ms total)",
+                        us, ops, ms
+                    );
+                }
+            }
+            OutputFormat::Json => {
+                println!("{}", report.to_json());
+            }
+        }
+        return;
+    }
 
     let checked = match verify_source(&ir_src, &manifest_src) {
         Ok(c) => c,
@@ -149,7 +310,7 @@ pub fn run() {
             OutputFormat::Text => {
                 println!(
                     "OK: {} verified against {} ({} instructions, {} capability uses, 0 IFC violations)",
-                    cli.ir_path,
+                    ir_path,
                     cli.manifest_path,
                     checked.steps.len(),
                     total_uses
@@ -158,7 +319,7 @@ pub fn run() {
             OutputFormat::Json => {
                 println!(
                     "{{\"ok\":true,\"ir\":\"{}\",\"manifest\":\"{}\",\"instructions\":{},\"capability_uses\":{}}}",
-                    json_escape(&cli.ir_path),
+                    json_escape(ir_path),
                     json_escape(&cli.manifest_path),
                     checked.steps.len(),
                     total_uses
@@ -179,7 +340,7 @@ pub fn run() {
                         c.max_uses
                     );
                 }
-                println!("=== Verified 2-Axis IFC Trace ({}) ===", cli.ir_path);
+                println!("=== Verified 2-Axis IFC Trace ({}) ===", ir_path);
                 for s in &checked.steps {
                     println!(
                         "  L{:02} | {:<48} | {:<7} | {:<9} | {}",

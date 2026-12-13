@@ -3,6 +3,7 @@
 mod checker;
 mod cli;
 mod exec;
+mod fuzz;
 mod ir;
 mod manifest;
 mod types;
@@ -24,8 +25,11 @@ fn main() {
 mod tests {
     use super::*;
     use crate::exec::execute_mock;
-    use crate::manifest::parse_fixtures;
+    use crate::fuzz::{run_bench, run_fuzz, verify_noninterference_oracle};
+    use crate::ir::parse_ir;
+    use crate::manifest::{parse_fixtures, parse_manifest};
     use crate::types::{Confidentiality, Integrity};
+    use std::collections::BTreeMap;
 
     const HOST_MANIFEST: &str = r#"
 [caps."cap.src.inbound_email"]
@@ -108,18 +112,14 @@ api_key = "KEY-SUPERSECRET-99"
             verify_source(VALID_TRIAGE_ZIR, HOST_MANIFEST).expect("valid triage should pass");
         assert_eq!(checked.steps.len(), 12);
         assert_eq!(checked.cap_usage.len(), 3);
-        // %0 is Public/Untrusted; %1 is Private/Trusted
         assert_eq!(checked.steps[0].conf, Confidentiality::Public);
         assert_eq!(checked.steps[0].integ, Integrity::Untrusted);
         assert_eq!(checked.steps[1].conf, Confidentiality::Private);
         assert_eq!(checked.steps[1].integ, Integrity::Trusted);
-        // %3 validated -> Public/Trusted
         assert_eq!(checked.steps[3].conf, Confidentiality::Public);
         assert_eq!(checked.steps[3].integ, Integrity::Trusted);
-        // %7 redacted -> Public/Trusted
         assert_eq!(checked.steps[7].conf, Confidentiality::Public);
         assert_eq!(checked.steps[7].integ, Integrity::Trusted);
-        // %10 joined Public/Trusted + Public/Untrusted -> Public/Untrusted
         assert_eq!(checked.steps[10].conf, Confidentiality::Public);
         assert_eq!(checked.steps[10].integ, Integrity::Untrusted);
     }
@@ -427,5 +427,108 @@ use $send:  cap.tool.send_email
         assert!(json.starts_with("{\"ok\":false,\"code\":\"E_INTEG_VIOLATION\""));
         assert!(json.contains("\"repair\":{\"action\":\"insert_before_call\",\"op\":\"@validate\",\"target_reg\":\"%1\",\"target_cap\":\"$send\""));
         assert!(json.contains("domain_allowlist(support.example.com)"));
+    }
+
+    #[test]
+    fn fuzz_soundness_zero_counterexamples_on_500_cases() {
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let report = run_fuzz(&manifest, 42, 500);
+        assert!(
+            report.counterexample.is_none(),
+            "unexpected counterexample: {:?}",
+            report.counterexample
+        );
+        assert_eq!(report.total_cases, 500);
+        assert!(report.static_passed >= 200);
+        assert!(report.verified_exec_ok >= 50);
+        assert!(report.strict_no_redact_checked >= 10);
+        assert!(report.rejections_by_code.contains_key("E_CONF_LEAK"));
+        assert!(report.rejections_by_code.contains_key("E_INTEG_VIOLATION"));
+    }
+
+    #[test]
+    fn fuzz_is_deterministic_for_identical_seed() {
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let r1 = run_fuzz(&manifest, 1337, 250);
+        let r2 = run_fuzz(&manifest, 1337, 250);
+        assert_eq!(r1.static_passed, r2.static_passed);
+        assert_eq!(r1.static_rejected, r2.static_rejected);
+        assert_eq!(r1.verified_exec_ok, r2.verified_exec_ok);
+        assert_eq!(r1.verified_exec_halted, r2.verified_exec_halted);
+        assert_eq!(r1.rejections_by_code, r2.rejections_by_code);
+        assert!(r1.to_json().contains("\"ok\":true"));
+    }
+
+    #[test]
+    fn oracle_detects_simulated_confidentiality_leak() {
+        // Mutation proof: bypass static checker on a leaky IR to prove the differential oracle catches it.
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let leaky_ir = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "triage@support.example.com"
+%3 = @const "Leak"
+     @call  $send to=%2 subject=%3 body=%1
+"#;
+        let prog = parse_ir(leaky_ir).unwrap();
+        let mut cap_map = BTreeMap::new();
+        for u in &prog.uses {
+            cap_map.insert(u.cap_id.clone(), u.manifest_name.clone());
+        }
+        let forged_checked = CheckedProgram {
+            cap_map,
+            cap_usage: Vec::new(),
+            steps: Vec::new(),
+            instructions: prog.instructions,
+        };
+        let ce = verify_noninterference_oracle(&forged_checked, &manifest, leaky_ir, 0)
+            .err()
+            .expect("oracle must catch confidentiality leak");
+        assert_eq!(ce.check_kind, "CONF_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn oracle_detects_simulated_integrity_leak() {
+        // Mutation proof: bypass static checker on an untrusted-to-trusted flow to prove the oracle catches it.
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let hijack_ir = r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read  $email
+%1 = @get   %0 summary
+%2 = @const "Subject"
+%3 = @const "Body"
+     @call  $send to=%1 subject=%2 body=%3
+"#;
+        let prog = parse_ir(hijack_ir).unwrap();
+        let mut cap_map = BTreeMap::new();
+        for u in &prog.uses {
+            cap_map.insert(u.cap_id.clone(), u.manifest_name.clone());
+        }
+        let forged_checked = CheckedProgram {
+            cap_map,
+            cap_usage: Vec::new(),
+            steps: Vec::new(),
+            instructions: prog.instructions,
+        };
+        let ce = verify_noninterference_oracle(&forged_checked, &manifest, hijack_ir, 0)
+            .err()
+            .expect("oracle must catch integrity leak");
+        assert_eq!(ce.check_kind, "INTEG_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn bench_runs_and_reports_nonzero_throughput() {
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let fixtures = parse_fixtures(BENIGN_FIXTURES).unwrap();
+        let report = run_bench(VALID_TRIAGE_ZIR, &manifest, Some(&fixtures), 100).unwrap();
+        assert_eq!(report.iterations, 100);
+        assert!(report.verify_ops_per_sec > 0.0);
+        assert!(report.end_to_end_ops_per_sec.unwrap() > 0.0);
+        assert!(report.to_json().contains("\"verify_and_run\":{"));
     }
 }

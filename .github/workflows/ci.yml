@@ -17,7 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency IFC, pc-taint, repair, and oracle mutation tests (warnings denied)
+      - name: Run zero-dependency library, integration, JSON, pc-taint, repair, and oracle mutation tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
@@ -84,5 +84,9 @@ jobs:
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 1000 --format json
+      - name: Run 5,000-case randomized multi-tool manifest soundness fuzzer (text and JSON)
+        run: |
+          cargo run --release -- fuzz --random-manifests --seed 42 --cases 5000
+          cargo run --release -- fuzz --random-manifests --seed 42 --cases 500 --format json
       - name: Run deterministic verifier and mocked execution microbenchmark
         run: cargo run --release -- bench examples/triage_if.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --iterations 5000

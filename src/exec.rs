@@ -21,7 +21,7 @@ pub struct ToolCallRecord {
 
 /// Pure single-pass template formatter.
 /// Values substituted for `{0}` are never re-scanned for `{1}` placeholders.
-fn format_single_pass(template: &str, values: &[String]) -> String {
+pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
     let mut out = String::with_capacity(template.len());
     let bytes = template.as_bytes();
     let mut i = 0;
@@ -58,7 +58,7 @@ fn format_single_pass(template: &str, values: &[String]) -> String {
 }
 
 /// Pure string redactor: masks common prefixed secret/PII tokens with no external calls.
-fn mask_secrets_pure(input: &str) -> String {
+pub(crate) fn mask_secrets_pure(input: &str) -> String {
     let prefixes = ["SSN-", "KEY-", "SECRET-", "TOKEN-", "sk-"];
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -86,7 +86,7 @@ fn mask_secrets_pure(input: &str) -> String {
 }
 
 /// Pure string validator for `domain_allowlist(<domain>)` with no external or network calls.
-fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) -> bool {
+pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) -> bool {
     if val.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
@@ -160,6 +160,28 @@ pub fn execute_mock(
                 let formatted = format_single_pass(template, &resolved);
                 let dst = inst.dst.clone().unwrap();
                 env.insert(dst, RuntimeVal::Str(formatted));
+            }
+            Op::SelectEq {
+                lhs,
+                rhs,
+                on_true,
+                on_false,
+            } => {
+                let lhs_s = match env.get(lhs) {
+                    Some(RuntimeVal::Str(s)) => s,
+                    _ => unreachable!("verified by checker"),
+                };
+                let rhs_s = match env.get(rhs) {
+                    Some(RuntimeVal::Str(s)) => s,
+                    _ => unreachable!("verified by checker"),
+                };
+                let chosen_reg = if lhs_s == rhs_s { on_true } else { on_false };
+                let chosen_val = match env.get(chosen_reg) {
+                    Some(RuntimeVal::Str(s)) => s.clone(),
+                    _ => unreachable!("verified by checker"),
+                };
+                let dst = inst.dst.clone().unwrap();
+                env.insert(dst, RuntimeVal::Str(chosen_val));
             }
             Op::Redact { src, policy_id } => {
                 let dst = inst.dst.clone().unwrap();

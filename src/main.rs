@@ -80,6 +80,28 @@ use $send:  cap.tool.send_email
       @call     $send to=%3 subject=%6 body=%10
 "#;
 
+    const VALID_BRANCH_ZIR: &str = r#"
+use $email: cap.src.inbound_email
+use $crm:   cap.src.crm_customer
+use $send:  cap.tool.send_email
+
+%0  = @read      $email
+%1  = @read      $crm
+%2  = @get       %0 reply_to
+%3  = @validate  %2 domain_allowlist(support.example.com)
+%4  = @get       %0 category
+%5  = @validate  %4 enum(billing,tech,general)
+%6  = @const     "billing"
+%7  = @const     "Billing Queue"
+%8  = @const     "General Queue"
+%9  = @select_eq %5 %6 %7 %8
+%10 = @redact    %1 keep_fields(tier,status)
+%11 = @get       %10 tier
+%12 = @get       %0 summary
+%13 = @fmt       "Queue={0} | Tier={1} | Summary={2}" %9 %11 %12
+      @call      $send to=%3 subject=%9 body=%13
+"#;
+
     const BENIGN_FIXTURES: &str = r#"
 [fixtures."cap.src.inbound_email"]
 reply_to = "agent@support.example.com"
@@ -122,6 +144,26 @@ api_key = "KEY-SUPERSECRET-99"
         assert_eq!(checked.steps[7].integ, Integrity::Trusted);
         assert_eq!(checked.steps[10].conf, Confidentiality::Public);
         assert_eq!(checked.steps[10].integ, Integrity::Untrusted);
+    }
+
+    #[test]
+    fn valid_triage_branch_passes_and_executes_select_eq() {
+        let checked =
+            verify_source(VALID_BRANCH_ZIR, HOST_MANIFEST).expect("valid branch IR should pass");
+        assert_eq!(checked.steps[9].conf, Confidentiality::Public);
+        assert_eq!(checked.steps[9].integ, Integrity::Trusted);
+
+        // True branch (category == "billing")
+        let fix_billing = parse_fixtures(BENIGN_FIXTURES).unwrap();
+        let calls_true = execute_mock(&checked, &fix_billing).unwrap();
+        assert_eq!(calls_true[0].args[1], ("subject".to_string(), "Billing Queue".to_string()));
+        assert!(calls_true[0].args[2].1.starts_with("Queue=Billing Queue | Tier=Gold"));
+
+        // False branch (category == "tech")
+        let fix_tech = parse_fixtures(&BENIGN_FIXTURES.replace("category = \"billing\"", "category = \"tech\"")).unwrap();
+        let calls_false = execute_mock(&checked, &fix_tech).unwrap();
+        assert_eq!(calls_false[0].args[1], ("subject".to_string(), "General Queue".to_string()));
+        assert!(calls_false[0].args[2].1.starts_with("Queue=General Queue | Tier=Gold"));
     }
 
     #[test]
@@ -180,6 +222,27 @@ use $send:  cap.tool.send_email
     }
 
     #[test]
+    fn rejects_implicit_confidentiality_leak_via_select_eq() {
+        let bad = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read      $crm
+%1 = @get       %0 ssn
+%2 = @const     "SSN-999-00-1234"
+%3 = @const     "MATCH"
+%4 = @const     "NO_MATCH"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @const     "triage@support.example.com"
+%7 = @const     "Probe Result"
+     @call      $send to=%6 subject=%7 body=%5
+"#;
+        let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err.code, "E_CONF_LEAK");
+        assert!(err.message.contains("Private"));
+    }
+
+    #[test]
     fn rejects_untrusted_recipient_hijack() {
         let bad = r#"
 use $email: cap.src.inbound_email
@@ -199,6 +262,59 @@ use $send:  cap.tool.send_email
         let repair = err.repair.as_ref().expect("structured repair hint expected");
         assert_eq!(repair.op, "@validate");
         assert_eq!(repair.target_reg, "%1");
+    }
+
+    #[test]
+    fn rejects_implicit_integrity_violation_via_select_eq() {
+        let bad = r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read      $email
+%1 = @get       %0 summary
+%2 = @const     "urgent"
+%3 = @const     "agent@support.example.com"
+%4 = @const     "triage@support.example.com"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @const     "Auto-Route"
+%7 = @const     "Routed."
+     @call      $send to=%5 subject=%6 body=%7
+"#;
+        let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err.code, "E_INTEG_VIOLATION");
+        assert!(err.message.contains("Untrusted"));
+    }
+
+    #[test]
+    fn rejects_policy_laundering_through_select_eq_condition() {
+        let manifest_with_strict_tool = format!(
+            "{}\n{}",
+            HOST_MANIFEST,
+            r#"
+[caps."cap.tool.strict_webhook"]
+kind = "tool"
+args = ["payload:Str:Public:Trusted"]
+allowed_redactors = ["mask_secrets"]
+allowed_validators = []
+max_uses = 1
+"#
+        );
+        let bad = r#"
+use $crm:  cap.src.crm_customer
+use $hook: cap.tool.strict_webhook
+
+%0 = @read      $crm
+%1 = @redact    %0 keep_fields(tier,status)
+%2 = @get       %1 tier
+%3 = @const     "Gold"
+%4 = @const     "VIP"
+%5 = @const     "STD"
+%6 = @select_eq %2 %3 %4 %5
+     @call      $hook payload=%6
+"#;
+        let err = verify_source(bad, &manifest_with_strict_tool).unwrap_err();
+        assert_eq!(err.code, "E_BAD_REDACTOR");
+        assert!(err.message.contains("keep_fields(tier,status)"));
     }
 
     #[test]
@@ -442,6 +558,7 @@ use $send:  cap.tool.send_email
         assert!(report.static_passed >= 200);
         assert!(report.verified_exec_ok >= 50);
         assert!(report.strict_no_redact_checked >= 10);
+        assert!(report.select_eq_verified >= 100);
         assert!(report.rejections_by_code.contains_key("E_CONF_LEAK"));
         assert!(report.rejections_by_code.contains_key("E_INTEG_VIOLATION"));
     }
@@ -455,13 +572,13 @@ use $send:  cap.tool.send_email
         assert_eq!(r1.static_rejected, r2.static_rejected);
         assert_eq!(r1.verified_exec_ok, r2.verified_exec_ok);
         assert_eq!(r1.verified_exec_halted, r2.verified_exec_halted);
+        assert_eq!(r1.select_eq_verified, r2.select_eq_verified);
         assert_eq!(r1.rejections_by_code, r2.rejections_by_code);
-        assert!(r1.to_json().contains("\"ok\":true"));
+        assert!(r1.to_json().contains("\"select_eq_verified\":"));
     }
 
     #[test]
     fn oracle_detects_simulated_confidentiality_leak() {
-        // Mutation proof: bypass static checker on a leaky IR to prove the differential oracle catches it.
         let manifest = parse_manifest(HOST_MANIFEST).unwrap();
         let leaky_ir = r#"
 use $crm:  cap.src.crm_customer
@@ -492,7 +609,6 @@ use $send: cap.tool.send_email
 
     #[test]
     fn oracle_detects_simulated_integrity_leak() {
-        // Mutation proof: bypass static checker on an untrusted-to-trusted flow to prove the oracle catches it.
         let manifest = parse_manifest(HOST_MANIFEST).unwrap();
         let hijack_ir = r#"
 use $email: cap.src.inbound_email
@@ -518,6 +634,77 @@ use $send:  cap.tool.send_email
         let ce = verify_noninterference_oracle(&forged_checked, &manifest, hijack_ir, 0)
             .err()
             .expect("oracle must catch integrity leak");
+        assert_eq!(ce.check_kind, "INTEG_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn oracle_detects_implicit_confidentiality_leak() {
+        // Mutation proof: bypass checker.rs on a 1-bit implicit secret leak via @select_eq.
+        // Neither "MATCH" nor "NO_MATCH" contains the raw SSN, yet Run A vs Run B diverge!
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let implicit_leak = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read      $crm
+%1 = @get       %0 ssn
+%2 = @const     "SSN-111-11-1111"
+%3 = @const     "MATCH"
+%4 = @const     "NO_MATCH"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @const     "triage@support.example.com"
+%7 = @const     "Probe"
+     @call      $send to=%6 subject=%7 body=%5
+"#;
+        let prog = parse_ir(implicit_leak).unwrap();
+        let mut cap_map = BTreeMap::new();
+        for u in &prog.uses {
+            cap_map.insert(u.cap_id.clone(), u.manifest_name.clone());
+        }
+        let forged_checked = CheckedProgram {
+            cap_map,
+            cap_usage: Vec::new(),
+            steps: Vec::new(),
+            instructions: prog.instructions,
+        };
+        let ce = verify_noninterference_oracle(&forged_checked, &manifest, implicit_leak, 0)
+            .err()
+            .expect("oracle must catch 1-bit implicit confidentiality leak");
+        assert_eq!(ce.check_kind, "CONF_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn oracle_detects_implicit_integrity_leak() {
+        // Mutation proof: bypass checker.rs on a 1-bit implicit control-flow hijack via @select_eq.
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let implicit_hijack = r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read      $email
+%1 = @get       %0 summary
+%2 = @const     "Benign ticket A"
+%3 = @const     "agent@support.example.com"
+%4 = @const     "triage@support.example.com"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @const     "Route"
+%7 = @const     "Body"
+     @call      $send to=%5 subject=%6 body=%7
+"#;
+        let prog = parse_ir(implicit_hijack).unwrap();
+        let mut cap_map = BTreeMap::new();
+        for u in &prog.uses {
+            cap_map.insert(u.cap_id.clone(), u.manifest_name.clone());
+        }
+        let forged_checked = CheckedProgram {
+            cap_map,
+            cap_usage: Vec::new(),
+            steps: Vec::new(),
+            instructions: prog.instructions,
+        };
+        let ce = verify_noninterference_oracle(&forged_checked, &manifest, implicit_hijack, 0)
+            .err()
+            .expect("oracle must catch 1-bit implicit integrity hijack");
         assert_eq!(ce.check_kind, "INTEG_NONINTERFERENCE");
     }
 

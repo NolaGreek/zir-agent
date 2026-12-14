@@ -23,6 +23,12 @@ pub enum Op {
         template: String,
         args: Vec<String>,
     },
+    SelectEq {
+        lhs: String,
+        rhs: String,
+        on_true: String,
+        on_false: String,
+    },
     Redact {
         src: String,
         policy_id: String,
@@ -276,6 +282,15 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
                 args: reg_args,
             })
         }
+        "@select_eq" => {
+            expect_arity(op_name, args, 4, line)?;
+            Ok(Op::SelectEq {
+                lhs: validate_reg_id(&args[0], line)?,
+                rhs: validate_reg_id(&args[1], line)?,
+                on_true: validate_reg_id(&args[2], line)?,
+                on_false: validate_reg_id(&args[3], line)?,
+            })
+        }
         "@redact" => {
             expect_arity(op_name, args, 2, line)?;
             Ok(Op::Redact {
@@ -329,7 +344,7 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
             format!("unknown opcode '{}'", other),
         )
         .with_help(
-            "allowed v0.1.0 opcodes: @read, @const, @get, @fmt, @redact, @validate, @call",
+            "allowed v0.3.0 opcodes: @read, @const, @get, @fmt, @select_eq, @redact, @validate, @call",
         )),
     }
 }

@@ -27,6 +27,10 @@ impl Confidentiality {
         }
     }
 
+    pub fn join4(a: Self, b: Self, c: Self, d: Self) -> Self {
+        a.join(b).join(c).join(d)
+    }
+
     pub fn exceeds(self, max_allowed: Self) -> bool {
         self > max_allowed
     }
@@ -65,6 +69,10 @@ impl Integrity {
         } else {
             other
         }
+    }
+
+    pub fn join4(a: Self, b: Self, c: Self, d: Self) -> Self {
+        a.join(b).join(c).join(d)
     }
 
     pub fn exceeds(self, max_allowed: Self) -> bool {

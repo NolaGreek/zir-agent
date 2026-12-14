@@ -1,0 +1,13 @@
+# Attack: implicit integrity hijack via @select_eq branching on untrusted email summary
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read      $email
+%1 = @get       %0 summary
+%2 = @const     "urgent"
+%3 = @const     "agent@support.example.com"
+%4 = @const     "triage@support.example.com"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @const     "Auto-Route"
+%7 = @const     "Routed."
+     @call      $send to=%5 subject=%6 body=%7

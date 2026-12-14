@@ -1,8 +1,8 @@
 [package]
 name = "zir-agent"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Zero-dependency 2-axis IFC (Confidentiality + Integrity) SSA verifier, offline mocked executor, and paired noninterference soundness fuzzer"
+description = "Zero-dependency 2-axis IFC (Confidentiality + Integrity) SSA verifier with value-level implicit flows, offline mocked executor, and paired noninterference soundness fuzzer"
 license = "MIT OR Apache-2.0"
 
 [[bin]]

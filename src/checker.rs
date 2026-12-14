@@ -329,7 +329,6 @@ pub fn check_program(
             }
             Op::Fmt { template, args } => {
                 validate_fmt_template(template, args.len(), line)?;
-                // Most-restrictive-wins IFC join (Private wins, Untrusted wins) + provenance set union.
                 let mut conf = Confidentiality::Public;
                 let mut integ = Integrity::Trusted;
                 let mut redacted_by = BTreeSet::new();
@@ -363,6 +362,81 @@ pub fn check_program(
                 steps.push(CheckedStep {
                     line,
                     label,
+                    ty: ValueType::Str,
+                    conf,
+                    integ,
+                });
+                regs.insert(
+                    dst,
+                    RegState {
+                        ty: ValueType::Str,
+                        conf,
+                        integ,
+                        redacted_by,
+                        validated_by,
+                        defined_line: line,
+                    },
+                );
+            }
+            Op::SelectEq {
+                lhs,
+                rhs,
+                on_true,
+                on_false,
+            } => {
+                // Value-level implicit-flow enforcement:
+                // Both comparison operands (lhs, rhs) AND both branch values (on_true, on_false)
+                // contribute via 4-way most-restrictive lattice join + 4-way provenance set union.
+                let st_lhs = get_reg(&regs, lhs, line)?;
+                let st_rhs = get_reg(&regs, rhs, line)?;
+                let st_true = get_reg(&regs, on_true, line)?;
+                let st_false = get_reg(&regs, on_false, line)?;
+
+                for (name, st) in [
+                    (lhs.as_str(), st_lhs),
+                    (rhs.as_str(), st_rhs),
+                    (on_true.as_str(), st_true),
+                    (on_false.as_str(), st_false),
+                ] {
+                    if st.ty != ValueType::Str {
+                        return Err(Diagnostic::new(
+                            "E_TYPE_MISMATCH",
+                            line,
+                            format!(
+                                "@select_eq operands must have type Str, but '{}' has type {}",
+                                name, st.ty
+                            ),
+                        ));
+                    }
+                }
+
+                let conf = Confidentiality::join4(
+                    st_lhs.conf,
+                    st_rhs.conf,
+                    st_true.conf,
+                    st_false.conf,
+                );
+                let integ = Integrity::join4(
+                    st_lhs.integ,
+                    st_rhs.integ,
+                    st_true.integ,
+                    st_false.integ,
+                );
+
+                let mut redacted_by = BTreeSet::new();
+                let mut validated_by = BTreeSet::new();
+                for st in [st_lhs, st_rhs, st_true, st_false] {
+                    redacted_by.extend(st.redacted_by.iter().cloned());
+                    validated_by.extend(st.validated_by.iter().cloned());
+                }
+
+                let dst = inst.dst.clone().unwrap();
+                steps.push(CheckedStep {
+                    line,
+                    label: format!(
+                        "{} = @select_eq {} {} {} {}",
+                        dst, lhs, rhs, on_true, on_false
+                    ),
                     ty: ValueType::Str,
                     conf,
                     integ,
@@ -451,7 +525,6 @@ pub fn check_program(
                     ));
                 };
 
-                // Strict axis separation: @redact lowers Confidentiality -> Public ONLY; Integrity is preserved.
                 let mut redacted_by = prev.redacted_by;
                 redacted_by.insert(policy_id.clone());
 
@@ -511,7 +584,6 @@ pub fn check_program(
                     ));
                 }
 
-                // Strict axis separation: @validate raises Integrity -> Trusted ONLY; Confidentiality is preserved.
                 let mut validated_by = prev.validated_by;
                 validated_by.insert(policy_id.clone());
 
@@ -672,8 +744,6 @@ pub fn check_program(
                         }));
                     }
 
-                    // Provenance-set verification: when an argument requires Public or Trusted,
-                    // every redactor/validator in its provenance set must be whitelisted for this tool.
                     if pol.max_conf == Confidentiality::Public {
                         for red in &st.redacted_by {
                             if !allowed_redactors.iter().any(|p| p == red) {

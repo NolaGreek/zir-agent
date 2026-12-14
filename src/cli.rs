@@ -207,6 +207,7 @@ pub fn run() {
                 println!("    - Verified exec OK:     {}", report.verified_exec_ok);
                 println!("    - Halted identically:   {}", report.verified_exec_halted);
                 println!("    - Strict no-@redact:    {}", report.strict_no_redact_checked);
+                println!("    - With @select_eq:      {}", report.select_eq_verified);
                 println!("  Static rejected:          {}", report.static_rejected);
                 for (code, count) in &report.rejections_by_code {
                     println!("    - {:<20} {}", code, count);
@@ -224,7 +225,10 @@ pub fn run() {
                     eprintln!("--- Minimal Counterexample IR ---\n{}", ce.program);
                     process::exit(1);
                 } else {
-                    println!("OK: 0 soundness counterexamples across {} randomized programs", report.total_cases);
+                    println!(
+                        "OK: 0 soundness counterexamples across {} randomized programs",
+                        report.total_cases
+                    );
                 }
             }
             OutputFormat::Json => {

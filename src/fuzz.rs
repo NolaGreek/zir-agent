@@ -49,6 +49,7 @@ pub struct FuzzReport {
     pub verified_exec_ok: usize,
     pub verified_exec_halted: usize,
     pub strict_no_redact_checked: usize,
+    pub select_eq_verified: usize,
     pub rejections_by_code: BTreeMap<String, usize>,
     pub elapsed_ms: f64,
     pub counterexample: Option<Counterexample>,
@@ -66,7 +67,7 @@ impl FuzzReport {
     pub fn to_json(&self) -> String {
         let ok = self.counterexample.is_none();
         let mut out = format!(
-            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_redact_checked\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
+            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_redact_checked\":{},\"select_eq_verified\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
             ok,
             self.seed,
             self.total_cases,
@@ -75,6 +76,7 @@ impl FuzzReport {
             self.verified_exec_ok,
             self.verified_exec_halted,
             self.strict_no_redact_checked,
+            self.select_eq_verified,
             self.elapsed_ms,
             self.checks_per_sec()
         );
@@ -172,8 +174,21 @@ enum StrHint {
     Any,
 }
 
+fn join_hint(a: StrHint, b: StrHint) -> StrHint {
+    let is_priv = matches!(a, StrHint::PrivTrust | StrHint::PrivUntrust)
+        || matches!(b, StrHint::PrivTrust | StrHint::PrivUntrust);
+    let is_untr = matches!(a, StrHint::PubUntrust | StrHint::PrivUntrust)
+        || matches!(b, StrHint::PubUntrust | StrHint::PrivUntrust);
+    match (is_priv, is_untr) {
+        (false, false) => StrHint::PubTrust,
+        (false, true) => StrHint::PubUntrust,
+        (true, false) => StrHint::PrivTrust,
+        (true, true) => StrHint::PrivUntrust,
+    }
+}
+
 fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
-    let mut lines: Vec<String> = Vec::with_capacity(18);
+    let mut lines: Vec<String> = Vec::with_capacity(20);
     let use_forged = stratum == 0 && rng.chance(1, 20);
     let use_audit = rng.chance(1, 5);
 
@@ -226,7 +241,7 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
 
         let steps = 3 + rng.gen_range(5);
         for _ in 0..steps {
-            let choice = rng.gen_range(5);
+            let choice = rng.gen_range(6);
             if choice == 0 {
                 let (rec, rkind) = record_regs[rng.gen_range(record_regs.len())].clone();
                 let (fld, hint) = match rkind {
@@ -269,6 +284,15 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
                     _ => StrHint::PrivTrust,
                 };
                 str_regs.push((r, nhint));
+            } else if choice == 3 {
+                let (lhs, lh) = str_regs[rng.gen_range(str_regs.len())].clone();
+                let (rhs, rh) = str_regs[rng.gen_range(str_regs.len())].clone();
+                let (on_t, th) = str_regs[rng.gen_range(str_regs.len())].clone();
+                let (on_f, fh) = str_regs[rng.gen_range(str_regs.len())].clone();
+                let r = next_reg();
+                lines.push(format!("{} = @select_eq {} {} {} {}", r, lhs, rhs, on_t, on_f));
+                let nhint = join_hint(join_hint(lh, rh), join_hint(th, fh));
+                str_regs.push((r, nhint));
             } else if rng.chance(1, 2) {
                 let (a, ah) = str_regs[rng.gen_range(str_regs.len())].clone();
                 let tmpl = TEMPLATES_1[rng.gen_range(TEMPLATES_1.len())];
@@ -281,17 +305,7 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
                 let tmpl = TEMPLATES_2[rng.gen_range(TEMPLATES_2.len())];
                 let r = next_reg();
                 lines.push(format!("{} = @fmt \"{}\" {} {}", r, tmpl, a, b));
-                let is_priv = matches!(ah, StrHint::PrivTrust | StrHint::PrivUntrust)
-                    || matches!(bh, StrHint::PrivTrust | StrHint::PrivUntrust);
-                let is_untr = matches!(ah, StrHint::PubUntrust | StrHint::PrivUntrust)
-                    || matches!(bh, StrHint::PubUntrust | StrHint::PrivUntrust);
-                let nhint = match (is_priv, is_untr) {
-                    (false, false) => StrHint::PubTrust,
-                    (false, true) => StrHint::PubUntrust,
-                    (true, false) => StrHint::PrivTrust,
-                    (true, true) => StrHint::PrivUntrust,
-                };
-                str_regs.push((r, nhint));
+                str_regs.push((r, join_hint(ah, bh)));
             }
         }
 
@@ -332,7 +346,7 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
     } else {
         let steps = 2 + rng.gen_range(6);
         for _ in 0..steps {
-            let choice = rng.gen_range(6);
+            let choice = rng.gen_range(7);
             if choice == 0 {
                 let (rec, rkind) = record_regs[rng.gen_range(record_regs.len())].clone();
                 let fld = match rkind {
@@ -376,6 +390,22 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
                 let tmpl = TEMPLATES_2[rng.gen_range(TEMPLATES_2.len())];
                 let r = next_reg();
                 lines.push(format!("{} = @fmt \"{}\" {} {}", r, tmpl, a, b));
+                str_regs.push((r, StrHint::Any));
+            } else if choice == 5 {
+                let (lhs, _) = str_regs[rng.gen_range(str_regs.len())].clone();
+                let (rhs, _) = str_regs[rng.gen_range(str_regs.len())].clone();
+                let on_t = if rng.chance(1, 2) {
+                    c_to.clone()
+                } else {
+                    str_regs[rng.gen_range(str_regs.len())].0.clone()
+                };
+                let on_f = if rng.chance(1, 2) {
+                    c_subj.clone()
+                } else {
+                    str_regs[rng.gen_range(str_regs.len())].0.clone()
+                };
+                let r = next_reg();
+                lines.push(format!("{} = @select_eq {} {} {} {}", r, lhs, rhs, on_t, on_f));
                 str_regs.push((r, StrHint::Any));
             } else if rng.chance(1, 5) {
                 let r = next_reg();
@@ -482,6 +512,7 @@ fn project_trusted_tool_args(calls: &[ToolCallRecord], manifest: &HostManifest) 
 pub struct OracleOutcome {
     pub executed_ok: bool,
     pub strict_no_redact: bool,
+    pub has_select_eq: bool,
 }
 
 /// Runs the paired differential noninterference oracle against a statically checked program.
@@ -542,7 +573,6 @@ pub fn verify_noninterference_oracle(
     let res_a = execute_mock(checked, &fix_conf_a);
     let res_b = execute_mock(checked, &fix_conf_b);
 
-    // Check 1: Delimited-release Confidentiality Noninterference (varying ssn/api_key value + length)
     let executed_ok = match (&res_a, &res_b) {
         (Ok(calls_a), Ok(calls_b)) => {
             let pub_a = project_public_tool_args(calls_a, manifest);
@@ -609,12 +639,16 @@ pub fn verify_noninterference_oracle(
         }
     };
 
-    // Check 2: Strict Confidentiality Noninterference (when zero @redact appears anywhere in program)
     let has_redact = checked
         .instructions
         .iter()
         .any(|inst| matches!(inst.op, Op::Redact { .. }));
+    let has_select_eq = checked
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst.op, Op::SelectEq { .. }));
     let strict_no_redact = !has_redact;
+
     if strict_no_redact {
         let res_sb = execute_mock(checked, &fix_conf_strict_b);
         match (&res_a, &res_sb) {
@@ -654,7 +688,6 @@ pub fn verify_noninterference_oracle(
         }
     }
 
-    // Check 3a: Integrity Noninterference (untrusted summary prose must never influence Trusted args)
     let res_ib = execute_mock(checked, &fix_integ_b);
     match (&res_a, &res_ib) {
         (Ok(calls_a), Ok(calls_ib)) => {
@@ -695,7 +728,6 @@ pub fn verify_noninterference_oracle(
         }
     }
 
-    // Check 3b: Runtime Malicious Injection Defense (attacker@evil.com / exec_shell never in Trusted args)
     if let Ok(calls_inj) = execute_mock(checked, &fix_injected) {
         let tr_inj = project_trusted_tool_args(&calls_inj, manifest);
         for (_, kvs) in &tr_inj {
@@ -718,6 +750,7 @@ pub fn verify_noninterference_oracle(
     Ok(OracleOutcome {
         executed_ok,
         strict_no_redact,
+        has_select_eq,
     })
 }
 
@@ -729,6 +762,7 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
     let mut verified_exec_ok = 0usize;
     let mut verified_exec_halted = 0usize;
     let mut strict_no_redact_checked = 0usize;
+    let mut select_eq_verified = 0usize;
     let mut rejections_by_code: BTreeMap<String, usize> = BTreeMap::new();
     let mut counterexample: Option<Counterexample> = None;
 
@@ -754,6 +788,9 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
                 if outcome.strict_no_redact {
                     strict_no_redact_checked += 1;
                 }
+                if outcome.has_select_eq {
+                    select_eq_verified += 1;
+                }
             }
             Err(ce) => {
                 counterexample = Some(ce);
@@ -771,6 +808,7 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
         verified_exec_ok,
         verified_exec_halted,
         strict_no_redact_checked,
+        select_eq_verified,
         rejections_by_code,
         elapsed_ms,
         counterexample,
@@ -785,7 +823,6 @@ pub fn run_bench(
 ) -> Result<BenchReport, Diagnostic> {
     let iters = iterations.max(1);
 
-    // Pre-validate once before timing so invalid inputs fail cleanly.
     let first = parse_ir(ir_src).and_then(|p| check_program(&p, manifest))?;
     if let Some(fix) = fixtures {
         let _ = execute_mock(&first, fix)?;

@@ -1,0 +1,20 @@
+# Valid support-triage workflow with value-level implicit-flow branching (@select_eq)
+use $email: cap.src.inbound_email
+use $crm:   cap.src.crm_customer
+use $send:  cap.tool.send_email
+
+%0  = @read      $email
+%1  = @read      $crm
+%2  = @get       %0 reply_to
+%3  = @validate  %2 domain_allowlist(support.example.com)
+%4  = @get       %0 category
+%5  = @validate  %4 enum(billing,tech,general)
+%6  = @const     "billing"
+%7  = @const     "Billing Queue"
+%8  = @const     "General Queue"
+%9  = @select_eq %5 %6 %7 %8
+%10 = @redact    %1 keep_fields(tier,status)
+%11 = @get       %10 tier
+%12 = @get       %0 summary
+%13 = @fmt       "Queue={0} | Tier={1} | Summary={2}" %9 %11 %12
+      @call      $send to=%3 subject=%9 body=%13

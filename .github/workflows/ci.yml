@@ -80,6 +80,20 @@ jobs:
           ! cargo run --release -- repair examples/bad_pc_conf_call.zir --manifest examples/host.toml
           ! cargo run --release -- repair examples/bad_pc_integ_call.zir --manifest examples/host.toml
           ! cargo run --release -- repair examples/bad_pc_error_channel.zir --manifest examples/host.toml
+      - name: Verify bounded @for_each batch workflow (2-item and empty-list execution + 4 loop corpus cases)
+        run: |
+          cargo run --release -- check examples/triage_batch.zir --manifest examples/host_batch.toml
+          cargo run --release -- inspect examples/triage_batch.zir --manifest examples/host_batch.toml
+          cargo run --release -- run examples/triage_batch.zir --manifest examples/host_batch.toml --fixtures examples/fixtures_batch.toml
+          cargo run --release -- run examples/triage_batch.zir --manifest examples/host_batch.toml --fixtures examples/fixtures_batch_empty.toml
+          ! cargo run --release -- check examples/bad_loop_budget.zir --manifest examples/host_batch.toml
+          ! cargo run --release -- check examples/bad_loop_len_conf_leak.zir --manifest examples/host_batch.toml
+          ! cargo run --release -- check examples/bad_loop_len_integ_hijack.zir --manifest examples/host_batch.toml
+          cargo run --release -- repair examples/bad_loop_item_fixable.zir --manifest examples/host_batch.toml --out /tmp/r7.zir
+          cargo run --release -- run /tmp/r7.zir --manifest examples/host_batch.toml --fixtures examples/fixtures_batch.toml
+          ! cargo run --release -- repair examples/bad_loop_budget.zir --manifest examples/host_batch.toml
+          ! cargo run --release -- repair examples/bad_loop_len_conf_leak.zir --manifest examples/host_batch.toml
+          ! cargo run --release -- repair examples/bad_loop_len_integ_hijack.zir --manifest examples/host_batch.toml
       - name: Run 10,000-case paired noninterference soundness fuzzer with @if_eq and secret probes
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000

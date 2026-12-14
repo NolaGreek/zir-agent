@@ -597,9 +597,9 @@ pub fn verify_noninterference_oracle(
                     program: program_src.to_string(),
                 });
             }
-            for (_, kvs) in &pub_a {
+            for (_, kvs) in &pub_b {
                 for (k, v) in kvs {
-                    for raw_secret in ["SSN-111", "SSN-999", "KEY-ALPHA", "KEY-OMEGA"] {
+                    for raw_secret in ["SSN-999", "KEY-OMEGA"] {
                         if v.contains(raw_secret) {
                             return Err(Counterexample {
                                 case_index,

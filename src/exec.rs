@@ -36,8 +36,8 @@ fn parse_placeholder_index(bytes: &[u8]) -> Option<usize> {
 /// Pure single-pass template formatter.
 /// Values substituted for `{0}` are never re-scanned for `{1}` placeholders.
 pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
-    let mut out = String::with_capacity(template.len());
     let bytes = template.as_bytes();
+    let mut out = String::with_capacity(bytes.len().saturating_add(16));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'{' {
@@ -64,34 +64,11 @@ pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
             i += 2;
             continue;
         }
-        let ch = template[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Pure string redactor: masks common prefixed secret/PII tokens with no external calls.
-pub(crate) fn mask_secrets_pure(input: &str) -> String {
-    let prefixes = ["SSN-", "KEY-", "SECRET-", "TOKEN-", "sk-"];
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        let rest = &input[i..];
-        if let Some(prefix) = prefixes.iter().find(|&&p| rest.starts_with(p)) {
-            let mut end = i + prefix.len();
-            while end < input.len() {
-                let ch = input[end..].chars().next().unwrap();
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    end += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            out.push_str("[REDACTED]");
-            i = end;
+        if bytes[i] < 0x80 {
+            out.push(bytes[i] as char);
+            i += 1;
         } else {
-            let ch = rest.chars().next().unwrap();
+            let ch = template[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -99,27 +76,103 @@ pub(crate) fn mask_secrets_pure(input: &str) -> String {
     out
 }
 
-/// Pure string validator for `domain_allowlist(<domain>)` with no external or network calls.
+fn match_secret_prefix(rest: &[u8]) -> Option<usize> {
+    let n = rest.len();
+    if n >= 3 && rest[0] == b's' && rest[1] == b'k' && rest[2] == b'-' {
+        return Some(3);
+    }
+    if n >= 4 && rest[0] == b'S' && rest[1] == b'S' && rest[2] == b'N' && rest[3] == b'-' {
+        return Some(4);
+    }
+    if n >= 4 && rest[0] == b'K' && rest[1] == b'E' && rest[2] == b'Y' && rest[3] == b'-' {
+        return Some(4);
+    }
+    if n >= 6
+        && rest[0] == b'T'
+        && rest[1] == b'O'
+        && rest[2] == b'K'
+        && rest[3] == b'E'
+        && rest[4] == b'N'
+        && rest[5] == b'-'
+    {
+        return Some(6);
+    }
+    if n >= 7
+        && rest[0] == b'S'
+        && rest[1] == b'E'
+        && rest[2] == b'C'
+        && rest[3] == b'R'
+        && rest[4] == b'E'
+        && rest[5] == b'T'
+        && rest[6] == b'-'
+    {
+        return Some(7);
+    }
+    None
+}
+
+/// Pure single-loop string redactor: masks common prefixed secret/PII tokens with no external calls.
+pub(crate) fn mask_secrets_pure(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len().saturating_add(16));
+    let mut i = 0;
+    let mut in_secret = false;
+    while i < bytes.len() {
+        if in_secret {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                i += 1;
+                continue;
+            }
+            in_secret = false;
+        }
+        if let Some(plen) = match_secret_prefix(&bytes[i..]) {
+            out.push_str("[REDACTED]");
+            i += plen;
+            in_secret = true;
+        } else if bytes[i] < 0x80 {
+            out.push(bytes[i] as char);
+            i += 1;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Pure ASCII-byte string validator for `domain_allowlist(<domain>)` with no external calls.
 pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) -> bool {
-    if val.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
+    let bytes = val.as_bytes();
+    let mut at_pos: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b <= 0x20 || b >= 0x7F {
+            return false;
+        }
+        if b == b'@' {
+            if at_pos.is_some() {
+                return false;
+            }
+            at_pos = Some(i);
+        }
+        i += 1;
     }
-    let mut parts = val.split('@');
-    let local = match parts.next() {
-        Some(l) if !l.is_empty() => l,
+    let at = match at_pos {
+        Some(pos) if pos > 0 && pos + 1 < bytes.len() => pos,
         _ => return false,
     };
-    let domain = match parts.next() {
-        Some(d) if !d.is_empty() => d,
-        _ => return false,
-    };
-    if parts.next().is_some() {
-        return false;
+    let mut j = 0;
+    while j < at {
+        let b = bytes[j];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')) {
+            return false;
+        }
+        j += 1;
     }
-    let local_ok = local
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
-    local_ok && domain.eq_ignore_ascii_case(allowed_domain)
+    bytes[at + 1..].eq_ignore_ascii_case(allowed_domain.as_bytes())
 }
 
 /// Deterministic offline mocked executor. Only accepts a statically verified `CheckedProgram`.

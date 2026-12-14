@@ -17,26 +17,6 @@ fn any_integ() -> Integrity {
     }
 }
 
-/// Simple byte-subslice matcher used in Kani postconditions to avoid std's TwoWaySearcher
-/// state-space explosion in CBMC.
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let limit = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= limit {
-        if &haystack[i..i + needle.len()] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// EXHAUSTIVE PROOF: Confidentiality join-semilattice axioms and policy soundness.
 #[kani::proof]
 fn proof_confidentiality_lattice_axioms() {
@@ -157,7 +137,7 @@ fn proof_axis_separation_soundness() {
 /// and returning `true` guarantees no control/whitespace bytes, exact single '@', non-empty local part,
 /// and exact case-insensitive domain match against `"a.b"`.
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(8)]
 fn proof_validate_domain_allowlist_ascii_bounded() {
     let buf: [u8; 6] = kani::any();
     let len: usize = kani::any();
@@ -174,13 +154,15 @@ fn proof_validate_domain_allowlist_ascii_bounded() {
         let bytes = s.as_bytes();
         let mut at_count: usize = 0;
         let mut at_pos: usize = 0;
-        for idx in 0..bytes.len() {
+        let mut idx = 0;
+        while idx < bytes.len() {
             let b = bytes[idx];
             assert!(b > 0x20 && b < 0x7F);
             if b == b'@' {
                 at_count += 1;
                 at_pos = idx;
             }
+            idx += 1;
         }
         assert_eq!(at_count, 1);
         assert!(at_pos > 0);
@@ -192,7 +174,7 @@ fn proof_validate_domain_allowlist_ascii_bounded() {
 /// BOUNDED PROOF (arbitrary UTF-8 len <= 4): `validate_domain_allowlist_pure` never panics
 /// on multi-byte UTF-8 inputs.
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(6)]
 fn proof_validate_domain_allowlist_utf8_panic_free() {
     let buf: [u8; 4] = kani::any();
     let len: usize = kani::any();
@@ -205,7 +187,7 @@ fn proof_validate_domain_allowlist_utf8_panic_free() {
 /// BOUNDED PROOF (ASCII len <= 4): `mask_secrets_pure` never panics or slices out of bounds,
 /// and never leaves raw `sk-`, `SSN-`, or `KEY-` tokens in its output.
 #[kani::proof]
-#[kani::unwind(16)]
+#[kani::unwind(12)]
 fn proof_mask_secrets_pure_bounded() {
     let buf: [u8; 4] = kani::any();
     let len: usize = kani::any();
@@ -218,15 +200,24 @@ fn proof_mask_secrets_pure_bounded() {
     let s = core::str::from_utf8(&buf[..len]).unwrap();
     let out = mask_secrets_pure(s);
     let ob = out.as_bytes();
-    assert!(!contains_bytes(ob, b"sk-"));
-    assert!(!contains_bytes(ob, b"SSN-"));
-    assert!(!contains_bytes(ob, b"KEY-"));
+    let n = ob.len();
+    let mut i = 0;
+    while i < n {
+        if i + 3 <= n {
+            assert!(!(ob[i] == b's' && ob[i + 1] == b'k' && ob[i + 2] == b'-'));
+        }
+        if i + 4 <= n {
+            assert!(!(ob[i] == b'S' && ob[i + 1] == b'S' && ob[i + 2] == b'N' && ob[i + 3] == b'-'));
+            assert!(!(ob[i] == b'K' && ob[i + 1] == b'E' && ob[i + 2] == b'Y' && ob[i + 3] == b'-'));
+        }
+        i += 1;
+    }
 }
 
 /// BOUNDED PROOF (ASCII template len <= 4): `format_single_pass` never panics or overflows
 /// on arbitrary malformed or well-formed templates.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(6)]
 fn proof_format_single_pass_template_panic_free() {
     let tbuf: [u8; 4] = kani::any();
     let tlen: usize = kani::any();
@@ -244,7 +235,7 @@ fn proof_format_single_pass_template_panic_free() {
 /// BOUNDED PROOF (ASCII value len <= 6): `format_single_pass` is strictly immune to
 /// second-pass placeholder injection when substituting arbitrary `v0` into `"{0}"`.
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(8)]
 fn proof_format_single_pass_no_placeholder_injection() {
     let vbuf: [u8; 6] = kani::any();
     let vlen: usize = kani::any();

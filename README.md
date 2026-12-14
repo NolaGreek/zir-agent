@@ -19,17 +19,18 @@ Built as an isolated sibling repository to [`pipeseal` v0.1.2](https://github.co
   * Enforces a **4-way lattice join** across `lhs`, `rhs`, `on_true`, and `on_false` on both Confidentiality and Integrity, plus a **4-way provenance set union**.
 * **Strict axis separation:** `@redact %src policy` **only** lowers Confidentiality (`Private -> Public`) and statically tracks surviving fields after `keep_fields(...)` (`E_FIELD_REDACTED`). `@validate %src policy` **only** raises Integrity (`Untrusted -> Trusted`) via pure string-only runtime validators (`domain_allowlist`, `enum`) with zero external calls.
 * **Paired Noninterference Soundness Fuzzer (`zir-agent fuzz`):** Deterministic `SplitMix64` two-stratum generator (emitting `@select_eq` across both strata) coupled to a mutation-tested differential execution oracle comparing only final manifest-projected tool arguments.
-* **Isolated Kani `0.68.0` Symbolic Proofs (`src/proofs.rs`, `.github/workflows/kani.yml`):** Kept strictly behind `#[cfg(kani)]` so the crate stays zero-dependency and fast `CI` stays ~15–20 seconds:
-  * **Exhaustive proofs (unbounded over entire enum domains):**
+* **Isolated Kani `0.68.0` Symbolic Proofs (`src/proofs.rs`, `.github/workflows/kani.yml`):** Kept strictly behind `#[cfg(kani)]` so the crate stays zero-dependency and fast `CI` stays ~15–25 seconds:
+  * **4 Exhaustive proofs (unbounded over entire enum domains):**
     1. `proof_confidentiality_lattice_axioms`: commutativity, associativity, idempotence, top/bottom identities, and policy-exceeds soundness.
     2. `proof_integrity_lattice_axioms`: same algebraic laws and policy-exceeds soundness for Integrity.
     3. `proof_select_eq_4way_taint_soundness`: 4-way `@select_eq` taint propagation and 1-bit implicit-leak impossibility across all symbolic label tuples.
     4. `proof_axis_separation_soundness`: `@redact` never alters Integrity checks and `@validate` never alters Confidentiality checks.
-  * **Bounded proofs (panic-freedom, overflow-freedom, and postconditions within explicit byte bounds):**
-    5. `proof_validate_domain_allowlist_ascii_bounded` (ASCII `len <= 8`): zero panics; `true` guarantees no control/whitespace chars, single `@`, non-empty local part, and exact case-insensitive domain match.
+  * **5 Bounded proofs (panic-freedom, overflow-freedom, and postconditions within explicit byte bounds):**
+    5. `proof_validate_domain_allowlist_ascii_bounded` (ASCII `len <= 6`): zero panics; `true` guarantees no control/whitespace chars, single `@`, non-empty local part, and exact case-insensitive domain match.
     6. `proof_validate_domain_allowlist_utf8_panic_free` (arbitrary UTF-8 `len <= 4`): zero panics on multi-byte UTF-8.
-    7. `proof_mask_secrets_pure_bounded` (ASCII `len <= 6`): zero panics/out-of-bounds slicing; output never contains raw `sk-`, `SSN-`, or `KEY-` tokens.
-    8. `proof_format_single_pass_bounded` (ASCII template `len <= 5`, value `len <= 6`): zero panics on malformed templates and exact anti-placeholder-injection (`format_single_pass("{0}", &[v0, "INJECTED"]) == v0`).
+    7. `proof_mask_secrets_pure_bounded` (ASCII `len <= 4`): zero panics/out-of-bounds slicing; output never contains raw `sk-`, `SSN-`, or `KEY-` tokens.
+    8. `proof_format_single_pass_template_panic_free` (ASCII template `len <= 4`): zero panics or integer overflows on arbitrary malformed/valid templates.
+    9. `proof_format_single_pass_no_placeholder_injection` (ASCII value `len <= 6`): exact anti-placeholder-injection (`format_single_pass("{0}", &[v0, "X"]) == v0`).
 * **Zero external crates + `#![forbid(unsafe_code)]`:** Built purely on Rust `std`.
 
 ## Quick Start

@@ -19,6 +19,20 @@ pub struct ToolCallRecord {
     pub args: Vec<(String, String)>,
 }
 
+fn parse_placeholder_index(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: usize = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some(acc)
+}
+
 /// Pure single-pass template formatter.
 /// Values substituted for `{0}` are never re-scanned for `{1}` placeholders.
 pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
@@ -37,7 +51,7 @@ pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
                 j += 1;
             }
             if j < bytes.len() {
-                if let Ok(idx) = template[i + 1..j].parse::<usize>() {
+                if let Some(idx) = parse_placeholder_index(&bytes[i + 1..j]) {
                     if let Some(val) = values.get(idx) {
                         out.push_str(val);
                     }

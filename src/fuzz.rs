@@ -71,7 +71,7 @@ impl FuzzReport {
     pub fn to_json(&self) -> String {
         let ok = self.counterexample.is_none();
         let mut out = format!(
-            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_declassify_checked\":{},\"select_eq_verified\":{},\"if_eq_verified\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
+            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_declassify_checked\":{},\"select_eq_verified\":{},\"if_eq_verified\":{},\"manifests_tested\":{},\"zero_source_manifests\":{},\"zero_tool_manifests\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
             ok,
             self.seed,
             self.total_cases,

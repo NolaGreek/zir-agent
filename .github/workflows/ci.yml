@@ -17,22 +17,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency IFC, declassification, repair, and oracle mutation tests (warnings denied)
+      - name: Run zero-dependency IFC, pc-taint, repair, and oracle mutation tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
-      - name: Verify valid support-triage and branch IRs (text and JSON output)
+      - name: Verify valid straight-line, @select_eq, and @if_eq IRs (text and JSON)
         run: |
           cargo run --release -- check examples/triage.zir --manifest examples/host.toml
           cargo run --release -- check examples/triage.zir --manifest examples/host.toml --format json
           cargo run --release -- check examples/triage_branch.zir --manifest examples/host.toml
-      - name: Inspect verified 2-axis IFC labels and capability budgets
-        run: cargo run --release -- inspect examples/triage_branch.zir --manifest examples/host.toml
-      - name: Run verified triage and branch IRs against benign fixtures (offline mocked executor)
+          cargo run --release -- check examples/triage_if.zir --manifest examples/host.toml
+      - name: Inspect verified 2-axis IFC + pc-taint trace and branch capability budgets
+        run: cargo run --release -- inspect examples/triage_if.zir --manifest examples/host.toml
+      - name: Run verified triage, branch, and @if_eq IRs against benign fixtures
         run: |
           cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
           cargo run --release -- run examples/triage_branch.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
-      - name: Verify explicit, implicit, and declassification-bypass static rejections fail cleanly
+          cargo run --release -- run examples/triage_if.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
+      - name: Verify explicit, implicit, declassification-bypass, and pc-taint rejections fail cleanly
         run: |
           ! cargo run --release -- check examples/bad_conf_leak.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_conf_leak.zir --manifest examples/host.toml --format json
@@ -47,10 +49,14 @@ jobs:
           ! cargo run --release -- check examples/bad_missing_keep_fields.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_multi_fix.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_budget.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_pc_conf_call.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_pc_integ_call.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_pc_error_channel.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_if_branch_fixable.zir --manifest examples/host.toml
       - name: Verify runtime validator blocks prompt-injected fixture before @call
         run: |
-          ! cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_injected.toml
-      - name: Verify deterministic JSON-driven repair corpus (5 fixable pass, 7 unfixable stay rejected)
+          ! cargo run --release -- run examples/triage_if.zir --manifest examples/host.toml --fixtures examples/fixtures_injected.toml
+      - name: Verify deterministic JSON-driven repair corpus (6 fixable pass, 10 unfixable stay rejected)
         run: |
           cargo run --release -- repair examples/bad_integ_hijack.zir --manifest examples/host.toml --out /tmp/r1.zir
           cargo run --release -- run /tmp/r1.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
@@ -62,6 +68,8 @@ jobs:
           cargo run --release -- run /tmp/r4.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
           cargo run --release -- repair examples/bad_multi_fix.zir --manifest examples/host.toml --out /tmp/r5.zir --format json
           cargo run --release -- run /tmp/r5.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
+          cargo run --release -- repair examples/bad_if_branch_fixable.zir --manifest examples/host.toml --out /tmp/r6.zir
+          cargo run --release -- run /tmp/r6.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
           ! cargo run --release -- repair examples/bad_conf_leak.zir --manifest examples/host.toml
           ! cargo run --release -- repair examples/bad_implicit_conf.zir --manifest examples/host.toml
           ! cargo run --release -- repair examples/bad_implicit_mask_bypass.zir --manifest examples/host.toml
@@ -69,9 +77,12 @@ jobs:
           ! cargo run --release -- repair examples/bad_field_redacted.zir --manifest examples/host.toml
           ! cargo run --release -- repair examples/bad_forged_cap.zir --manifest examples/host.toml
           ! cargo run --release -- repair examples/bad_budget.zir --manifest examples/host.toml
-      - name: Run 10,000-case paired noninterference soundness fuzzer with secret probes (text and JSON)
+          ! cargo run --release -- repair examples/bad_pc_conf_call.zir --manifest examples/host.toml
+          ! cargo run --release -- repair examples/bad_pc_integ_call.zir --manifest examples/host.toml
+          ! cargo run --release -- repair examples/bad_pc_error_channel.zir --manifest examples/host.toml
+      - name: Run 10,000-case paired noninterference soundness fuzzer with @if_eq and secret probes
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 1000 --format json
       - name: Run deterministic verifier and mocked execution microbenchmark
-        run: cargo run --release -- bench examples/triage_branch.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --iterations 5000
+        run: cargo run --release -- bench examples/triage_if.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --iterations 5000

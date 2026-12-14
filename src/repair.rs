@@ -1,3 +1,4 @@
+use crate::json::parse_json;
 use crate::types::{json_escape, parse_keep_fields_policy};
 use crate::verify_source;
 use std::collections::BTreeSet;
@@ -74,97 +75,32 @@ impl RepairReport {
     }
 }
 
-fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{}\":", key);
-    let pos = json.find(&needle)?;
-    Some(json[pos + needle.len()..].trim_start())
-}
-
-fn parse_json_string_at(s: &str) -> Option<(String, &str)> {
-    let bytes = s.as_bytes();
-    if bytes.first().copied() != Some(b'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 1;
-            if i >= bytes.len() {
-                return None;
-            }
-            match bytes[i] {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                other => out.push(other as char),
-            }
-            i += 1;
-        } else if b == b'"' {
-            return Some((out, &s[i + 1..]));
-        } else {
-            let ch = s[i..].chars().next()?;
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    None
-}
-
-fn parse_json_usize_at(s: &str) -> Option<usize> {
-    let end = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
-    if end == 0 {
-        return None;
-    }
-    s[..end].parse().ok()
-}
-
-fn parse_json_string_array_at(s: &str) -> Option<Vec<String>> {
-    let mut rest = s.strip_prefix('[')?.trim_start();
-    let mut items = Vec::new();
-    if rest.starts_with(']') {
-        return Some(items);
-    }
-    loop {
-        let (val, after) = parse_json_string_at(rest)?;
-        items.push(val);
-        rest = after.trim_start();
-        if rest.starts_with(',') {
-            rest = rest[1..].trim_start();
-        } else if rest.starts_with(']') {
-            return Some(items);
-        } else {
-            return None;
-        }
-    }
-}
-
-/// Parses ONLY the serialized `--format json` diagnostic string produced by `Diagnostic::to_json()`.
+/// Strictly parses the serialized `--format json` diagnostic emitted by `Diagnostic::to_json()`
+/// using the RFC 8259 / I-JSON recursive-descent parser (`crate::json::parse_json`).
+/// Immune to substring spoofing inside `message` or `help` fields and rejects duplicate keys.
 pub fn parse_diagnostic_json(json: &str) -> Option<ParsedDiagnosticJson> {
-    let code_raw = find_json_field_value(json, "code")?;
-    let (code, _) = parse_json_string_at(code_raw)?;
-    let line_raw = find_json_field_value(json, "line")?;
-    let line = parse_json_usize_at(line_raw)?;
+    let root = parse_json(json).ok()?;
+    let obj = root.as_object()?;
+    let code = obj.get("code")?.as_str()?.to_string();
+    let line = obj.get("line")?.as_usize()?;
 
-    let repair_raw = find_json_field_value(json, "repair")?;
-    let repair = if repair_raw.starts_with("null") {
+    let repair_val = obj.get("repair")?;
+    let repair = if repair_val.is_null() {
         None
-    } else if repair_raw.starts_with('{') {
-        let (action, _) = parse_json_string_at(find_json_field_value(repair_raw, "action")?)?;
-        let (op, _) = parse_json_string_at(find_json_field_value(repair_raw, "op")?)?;
-        let (target_reg, _) =
-            parse_json_string_at(find_json_field_value(repair_raw, "target_reg")?)?;
-        let target_arg = match find_json_field_value(repair_raw, "target_arg") {
-            Some(v) if v.starts_with('"') => Some(parse_json_string_at(v)?.0),
+    } else {
+        let robj = repair_val.as_object()?;
+        let action = robj.get("action")?.as_str()?.to_string();
+        let op = robj.get("op")?.as_str()?.to_string();
+        let target_reg = robj.get("target_reg")?.as_str()?.to_string();
+        let target_arg = match robj.get("target_arg") {
+            Some(v) if !v.is_null() => Some(v.as_str()?.to_string()),
             _ => None,
         };
-        let allowed_policies =
-            parse_json_string_array_at(find_json_field_value(repair_raw, "allowed_policies")?)?;
+        let pol_arr = robj.get("allowed_policies")?.as_array()?;
+        let mut allowed_policies = Vec::with_capacity(pol_arr.len());
+        for item in pol_arr {
+            allowed_policies.push(item.as_str()?.to_string());
+        }
         Some(ParsedRepairPayload {
             action,
             op,
@@ -172,8 +108,6 @@ pub fn parse_diagnostic_json(json: &str) -> Option<ParsedDiagnosticJson> {
             target_arg,
             allowed_policies,
         })
-    } else {
-        None
     };
 
     Some(ParsedDiagnosticJson { code, line, repair })
@@ -207,7 +141,12 @@ fn allocate_fresh_reg(ir: &str, step_idx: usize) -> String {
     }
 }
 
-fn rewrite_call_arg_token(line: &str, target_arg: Option<&str>, old_reg: &str, new_reg: &str) -> Option<String> {
+fn rewrite_call_arg_token(
+    line: &str,
+    target_arg: Option<&str>,
+    old_reg: &str,
+    new_reg: &str,
+) -> Option<String> {
     let mut changed = false;
     let tokens: Vec<String> = line
         .split_whitespace()

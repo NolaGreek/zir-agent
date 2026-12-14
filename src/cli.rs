@@ -1,5 +1,5 @@
 use crate::exec::execute_mock;
-use crate::fuzz::{run_bench, run_fuzz};
+use crate::fuzz::{run_bench, run_fuzz, run_fuzz_random_manifests};
 use crate::manifest::{parse_fixtures, parse_manifest};
 use crate::repair::repair_source;
 use crate::types::{json_escape, Diagnostic};
@@ -17,7 +17,8 @@ enum OutputFormat {
 struct CliArgs {
     cmd: String,
     ir_path: Option<String>,
-    manifest_path: String,
+    manifest_path: Option<String>,
+    random_manifests: bool,
     fixtures_path: Option<String>,
     out_path: Option<String>,
     seed: u64,
@@ -34,6 +35,7 @@ fn usage() {
     eprintln!("  zir-agent run <pipeline.zir> --manifest <host.toml> --fixtures <fixtures.toml> [--format text|json]");
     eprintln!("  zir-agent repair <pipeline.zir> --manifest <host.toml> [--max-steps <n>] [--out <repaired.zir>] [--format text|json]");
     eprintln!("  zir-agent fuzz --manifest <host.toml> [--seed <u64>] [--cases <n>] [--format text|json]");
+    eprintln!("  zir-agent fuzz --random-manifests [--seed <u64>] [--cases <n>] [--format text|json]");
     eprintln!("  zir-agent bench <pipeline.zir> --manifest <host.toml> [--fixtures <fixtures.toml>] [--iterations <n>] [--format text|json]");
 }
 
@@ -51,6 +53,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 
     let mut ir_path: Option<String> = None;
     let mut manifest_path: Option<String> = None;
+    let mut random_manifests = false;
     let mut fixtures_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut seed: u64 = 42;
@@ -70,6 +73,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             manifest_path = Some(args[i].clone());
         } else if let Some(val) = a.strip_prefix("--manifest=") {
             manifest_path = Some(val.to_string());
+        } else if a == "--random-manifests" {
+            random_manifests = true;
         } else if a == "--fixtures" {
             i += 1;
             if i >= args.len() {
@@ -160,10 +165,18 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         i += 1;
     }
 
-    let manifest = manifest_path.ok_or_else(|| {
-        "missing required --manifest <host.toml> (default-deny: host capability manifest is mandatory)"
-            .to_string()
-    })?;
+    if random_manifests && cmd != "fuzz" {
+        return Err("--random-manifests is only valid with the 'fuzz' subcommand".to_string());
+    }
+    if random_manifests && manifest_path.is_some() {
+        return Err("cannot combine --manifest and --random-manifests".to_string());
+    }
+    if !random_manifests && manifest_path.is_none() {
+        return Err(
+            "missing required --manifest <host.toml> (default-deny: host capability manifest is mandatory)"
+                .to_string(),
+        );
+    }
     if cmd != "fuzz" && ir_path.is_none() {
         return Err("missing <pipeline.zir> file path".to_string());
     }
@@ -186,7 +199,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     Ok(CliArgs {
         cmd,
         ir_path,
-        manifest_path: manifest,
+        manifest_path,
+        random_manifests,
         fixtures_path,
         out_path,
         seed,
@@ -216,26 +230,44 @@ pub fn run() {
         }
     };
 
-    let manifest_src = match fs::read_to_string(&cli.manifest_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: failed to read manifest '{}': {}", cli.manifest_path, e);
-            process::exit(1);
-        }
-    };
-
     if cli.cmd == "fuzz" {
-        let manifest = match parse_manifest(&manifest_src) {
-            Ok(m) => m,
-            Err(diag) => emit_error_and_exit(&diag, cli.format),
+        let report = if cli.random_manifests {
+            run_fuzz_random_manifests(cli.seed, cli.cases)
+        } else {
+            let mpath = cli.manifest_path.as_ref().unwrap();
+            let manifest_src = match fs::read_to_string(mpath) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to read manifest '{}': {}", mpath, e);
+                    process::exit(1);
+                }
+            };
+            let manifest = match parse_manifest(&manifest_src) {
+                Ok(m) => m,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            };
+            run_fuzz(&manifest, cli.seed, cli.cases)
         };
-        let report = run_fuzz(&manifest, cli.seed, cli.cases);
+
         match cli.format {
             OutputFormat::Text => {
-                println!(
-                    "=== Paired Noninterference Soundness Fuzzer (seed={}, cases={}) ===",
-                    report.seed, report.total_cases
-                );
+                if cli.random_manifests {
+                    println!(
+                        "=== Randomized Multi-Tool Manifest Soundness Fuzzer (seed={}, cases={}) ===",
+                        report.seed, report.total_cases
+                    );
+                    println!(
+                        "  Manifests tested:         {} (0-source: {}, 0-tool: {})",
+                        report.manifests_tested,
+                        report.zero_source_manifests,
+                        report.zero_tool_manifests
+                    );
+                } else {
+                    println!(
+                        "=== Paired Noninterference Soundness Fuzzer (seed={}, cases={}) ===",
+                        report.seed, report.total_cases
+                    );
+                }
                 println!(
                     "  Static passed:            {} ({:.1}%)",
                     report.static_passed,
@@ -281,6 +313,15 @@ pub fn run() {
         }
         return;
     }
+
+    let manifest_path = cli.manifest_path.as_ref().unwrap();
+    let manifest_src = match fs::read_to_string(manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read manifest '{}': {}", manifest_path, e);
+            process::exit(1);
+        }
+    };
 
     let ir_path = cli.ir_path.as_ref().unwrap();
     let ir_src = match fs::read_to_string(ir_path) {
@@ -405,7 +446,7 @@ pub fn run() {
                 println!(
                     "OK: {} verified against {} ({} instructions, {} capability uses, 0 IFC violations)",
                     ir_path,
-                    cli.manifest_path,
+                    manifest_path,
                     checked.steps.len(),
                     total_uses
                 );
@@ -414,7 +455,7 @@ pub fn run() {
                 println!(
                     "{{\"ok\":true,\"ir\":\"{}\",\"manifest\":\"{}\",\"instructions\":{},\"capability_uses\":{}}}",
                     json_escape(ir_path),
-                    json_escape(&cli.manifest_path),
+                    json_escape(manifest_path),
                     checked.steps.len(),
                     total_uses
                 );
@@ -423,7 +464,7 @@ pub fn run() {
     } else if cli.cmd == "inspect" {
         match cli.format {
             OutputFormat::Text => {
-                println!("=== Capabilities ({}) ===", cli.manifest_path);
+                println!("=== Capabilities ({}) ===", manifest_path);
                 for c in &checked.cap_usage {
                     println!(
                         "  {:<7} -> {:<24} kind={:<6} uses={}/{}",

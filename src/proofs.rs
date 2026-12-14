@@ -2,6 +2,7 @@ use crate::exec::{
     format_max_out_len, format_single_pass_into_slice, mask_max_out_len, mask_secrets_into_slice,
     parse_placeholder_index, validate_domain_allowlist_bytes,
 };
+use crate::json::{validate_json_syntax_bytes, JsonErrorKind, MAX_JSON_DEPTH};
 use crate::types::{merge_branch_cap_uses, Confidentiality, Integrity, PcLabels, RedactorKind};
 
 fn any_conf() -> Confidentiality {
@@ -375,5 +376,39 @@ fn proof_parse_placeholder_index_bounded() {
             assert!(input[i].is_ascii_digit());
             i += 1;
         }
+    }
+}
+
+/// BOUNDED PROOF 13 (arbitrary raw bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// `validate_json_syntax_bytes` never panics, overflows, or indexes out of bounds on ANY byte sequence.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_json_syntax_validator_bounded_panic_free() {
+    let buf: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 6);
+    let _ = validate_json_syntax_bytes(&buf[..len]);
+}
+
+/// EXHAUSTIVE PROOF 14 (over symbolic array depth `1..=18`): proves `validate_json_syntax_bytes`
+/// accepts nested arrays up to `MAX_JSON_DEPTH` (16) and strictly rejects depth > `MAX_JSON_DEPTH`
+/// with `Err(JsonErrorKind::DepthExceeded)`.
+#[kani::proof]
+#[kani::unwind(38)]
+fn proof_json_depth_cap_enforced() {
+    let depth: usize = kani::any();
+    kani::assume(depth >= 1 && depth <= 18);
+    let mut buf = [0u8; 36];
+    let mut i = 0;
+    while i < depth {
+        buf[i] = b'[';
+        buf[depth + i] = b']';
+        i += 1;
+    }
+    let res = validate_json_syntax_bytes(&buf[..depth * 2]);
+    if depth <= MAX_JSON_DEPTH {
+        assert_eq!(res, Ok(()));
+    } else {
+        assert_eq!(res, Err(JsonErrorKind::DepthExceeded));
     }
 }

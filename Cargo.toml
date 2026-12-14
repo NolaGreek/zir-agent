@@ -1,9 +1,13 @@
 [package]
 name = "zir-agent"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "Zero-dependency 2-axis IFC SSA verifier with structured if/else pc-taint, strict delimited-release declassification, deterministic JSON-driven repair, paired noninterference fuzzer, and Kani symbolic proofs"
+description = "Zero-dependency Rust library and CLI for 2-axis IFC SSA verification with structured pc-taint, strict RFC 8259 JSON parsing, deterministic repair, randomized-manifest fuzzing, and Kani symbolic proofs"
 license = "MIT OR Apache-2.0"
+
+[lib]
+name = "zir_agent"
+path = "src/lib.rs"
 
 [[bin]]
 name = "zir-agent"

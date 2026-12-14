@@ -1,0 +1,17 @@
+# Fixable: clean (Public, Trusted) @if_eq branch missing @validate on reply_to inside branch
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read     $email
+%1 = @get      %0 reply_to
+%2 = @get      %0 category
+%3 = @validate %2 enum(billing,tech,general)
+%4 = @const    "billing"
+%5 = @const    "Billing Ack"
+%6 = @const    "Received."
+
+@if_eq %3 %4
+  @call $send to=%1 subject=%5 body=%6
+@else
+  @call $send to=%1 subject=%5 body=%6
+@end

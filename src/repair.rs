@@ -244,6 +244,10 @@ fn apply_json_repair(
             return None;
         }
         let call_idx = parsed.line - 1;
+        let leading_ws: String = lines[call_idx]
+            .chars()
+            .take_while(|c| c.is_ascii_whitespace())
+            .collect();
         let updated_call = rewrite_call_arg_token(
             &lines[call_idx],
             payload.target_arg.as_deref(),
@@ -251,8 +255,8 @@ fn apply_json_repair(
             &fresh_reg,
         )?;
         let inserted = format!("{} = {} {} {}", fresh_reg, payload.op, payload.target_reg, policy);
-        lines[call_idx] = updated_call;
-        lines.insert(call_idx, inserted.clone());
+        lines[call_idx] = format!("{}{}", leading_ws, updated_call);
+        lines.insert(call_idx, format!("{}{}", leading_ws, inserted));
         let mut next_ir = lines.join("\n");
         if ir.ends_with('\n') {
             next_ir.push('\n');

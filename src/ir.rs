@@ -1,5 +1,7 @@
 use crate::types::Diagnostic;
 
+pub const MAX_IF_DEPTH: usize = 4;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapUse {
     pub cap_id: String,
@@ -41,6 +43,13 @@ pub enum Op {
         cap_id: String,
         args: Vec<(String, String)>,
     },
+    IfEq {
+        lhs: String,
+        rhs: String,
+        then_body: Vec<Instruction>,
+        else_body: Vec<Instruction>,
+        else_line: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +63,16 @@ pub struct Instruction {
 pub struct Program {
     pub uses: Vec<CapUse>,
     pub instructions: Vec<Instruction>,
+}
+
+struct OpenIfFrame {
+    lhs: String,
+    rhs: String,
+    if_line: usize,
+    else_line: Option<usize>,
+    in_else: bool,
+    then_body: Vec<Instruction>,
+    else_body: Vec<Instruction>,
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -338,20 +357,42 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
                 args: kv_args,
             })
         }
+        "@if_eq" | "@else" | "@end" => Err(Diagnostic::new(
+            "E_SYNTAX",
+            line,
+            format!("control-flow directive '{}' cannot assign to a destination register", op_name),
+        )),
         other => Err(Diagnostic::new(
             "E_UNKNOWN_OP",
             line,
             format!("unknown opcode '{}'", other),
         )
         .with_help(
-            "allowed v0.3.0 opcodes: @read, @const, @get, @fmt, @select_eq, @redact, @validate, @call",
+            "allowed v0.6.0 opcodes: @read, @const, @get, @fmt, @select_eq, @redact, @validate, @call, @if_eq/@else/@end",
         )),
+    }
+}
+
+fn push_instruction(
+    top: &mut Vec<Instruction>,
+    stack: &mut [OpenIfFrame],
+    inst: Instruction,
+) {
+    if let Some(frame) = stack.last_mut() {
+        if frame.in_else {
+            frame.else_body.push(inst);
+        } else {
+            frame.then_body.push(inst);
+        }
+    } else {
+        top.push(inst);
     }
 }
 
 pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
     let mut uses = Vec::new();
     let mut instructions = Vec::new();
+    let mut stack: Vec<OpenIfFrame> = Vec::new();
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
@@ -361,11 +402,11 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
         }
 
         if let Some(rest) = clean.strip_prefix("use ") {
-            if !instructions.is_empty() {
+            if !instructions.is_empty() || !stack.is_empty() {
                 return Err(Diagnostic::new(
                     "E_SYNTAX",
                     line_no,
-                    "capability 'use' declarations must appear before instructions",
+                    "capability 'use' declarations must appear at top level before instructions",
                 ));
             }
             let (lhs, rhs) = rest.split_once(':').ok_or_else(|| {
@@ -394,7 +435,68 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
 
         if clean.starts_with('@') {
             let parts = tokenize_args(clean, line_no)?;
-            let op_name = &parts[0];
+            let op_name = parts[0].as_str();
+            if op_name == "@if_eq" {
+                if stack.len() >= MAX_IF_DEPTH {
+                    return Err(Diagnostic::new(
+                        "E_NESTING_LIMIT",
+                        line_no,
+                        format!(
+                            "@if_eq nesting depth exceeds maximum allowed depth of {}",
+                            MAX_IF_DEPTH
+                        ),
+                    ));
+                }
+                expect_arity(op_name, &parts[1..], 2, line_no)?;
+                let lhs = validate_reg_id(&parts[1], line_no)?;
+                let rhs = validate_reg_id(&parts[2], line_no)?;
+                stack.push(OpenIfFrame {
+                    lhs,
+                    rhs,
+                    if_line: line_no,
+                    else_line: None,
+                    in_else: false,
+                    then_body: Vec::new(),
+                    else_body: Vec::new(),
+                });
+                continue;
+            }
+            if op_name == "@else" {
+                expect_arity(op_name, &parts[1..], 0, line_no)?;
+                let frame = stack.last_mut().ok_or_else(|| {
+                    Diagnostic::new("E_SYNTAX", line_no, "'@else' without matching '@if_eq'")
+                })?;
+                if frame.in_else {
+                    return Err(Diagnostic::new(
+                        "E_SYNTAX",
+                        line_no,
+                        "duplicate '@else' in the same '@if_eq' block",
+                    ));
+                }
+                frame.in_else = true;
+                frame.else_line = Some(line_no);
+                continue;
+            }
+            if op_name == "@end" {
+                expect_arity(op_name, &parts[1..], 0, line_no)?;
+                let frame = stack.pop().ok_or_else(|| {
+                    Diagnostic::new("E_SYNTAX", line_no, "'@end' without matching '@if_eq'")
+                })?;
+                let inst = Instruction {
+                    dst: None,
+                    op: Op::IfEq {
+                        lhs: frame.lhs,
+                        rhs: frame.rhs,
+                        then_body: frame.then_body,
+                        else_body: frame.else_body,
+                        else_line: frame.else_line,
+                    },
+                    line: frame.if_line,
+                };
+                push_instruction(&mut instructions, &mut stack, inst);
+                continue;
+            }
+
             let op = parse_op(op_name, &parts[1..], line_no)?;
             if !matches!(op, Op::Call { .. }) {
                 return Err(Diagnostic::new(
@@ -403,11 +505,15 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
                     format!("opcode '{}' produces a value and must assign to a '%reg'", op_name),
                 ));
             }
-            instructions.push(Instruction {
-                dst: None,
-                op,
-                line: line_no,
-            });
+            push_instruction(
+                &mut instructions,
+                &mut stack,
+                Instruction {
+                    dst: None,
+                    op,
+                    line: line_no,
+                },
+            );
             continue;
         }
 
@@ -436,11 +542,15 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
                     "@call is a tool sink effect and cannot assign to a destination register",
                 ));
             }
-            instructions.push(Instruction {
-                dst: Some(dst),
-                op,
-                line: line_no,
-            });
+            push_instruction(
+                &mut instructions,
+                &mut stack,
+                Instruction {
+                    dst: Some(dst),
+                    op,
+                    line: line_no,
+                },
+            );
             continue;
         }
 
@@ -449,7 +559,20 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
             line_no,
             format!("unexpected statement '{}'", clean),
         )
-        .with_help("expected 'use $cap: name', '%dst = @op ...', or '@call $tool k=%reg ...'"));
+        .with_help(
+            "expected 'use $cap: name', '%dst = @op ...', '@call $tool k=%reg ...', or '@if_eq/@else/@end'",
+        ));
+    }
+
+    if let Some(unclosed) = stack.last() {
+        return Err(Diagnostic::new(
+            "E_SYNTAX",
+            unclosed.if_line,
+            format!(
+                "unclosed '@if_eq' block opened on line {}; missing '@end'",
+                unclosed.if_line
+            ),
+        ));
     }
 
     Ok(Program { uses, instructions })

@@ -1,0 +1,14 @@
+# Attack (Unfixable): side-effect confidentiality leak — Private SSN decides whether $send runs
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "triage@support.example.com"
+%4 = @const "Alert"
+%5 = @const "Ping"
+
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end

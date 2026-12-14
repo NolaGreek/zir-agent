@@ -856,6 +856,7 @@ use $send: cap.tool.send_email
         assert!(report.verified_exec_ok >= 50);
         assert!(report.strict_no_declassify_checked >= 10);
         assert!(report.select_eq_verified >= 100);
+        assert!(report.if_eq_verified >= 100);
         assert!(report.rejections_by_code.contains_key("E_CONF_LEAK"));
         assert!(report.rejections_by_code.contains_key("E_INTEG_VIOLATION"));
         assert!(report.rejections_by_code.contains_key("E_DECLASSIFY_DENIED"));
@@ -871,6 +872,7 @@ use $send: cap.tool.send_email
         assert_eq!(r1.verified_exec_ok, r2.verified_exec_ok);
         assert_eq!(r1.verified_exec_halted, r2.verified_exec_halted);
         assert_eq!(r1.select_eq_verified, r2.select_eq_verified);
+        assert_eq!(r1.if_eq_verified, r2.if_eq_verified);
         assert_eq!(r1.rejections_by_code, r2.rejections_by_code);
         assert!(r1.to_json().contains("\"strict_no_declassify_checked\":"));
     }
@@ -1037,6 +1039,416 @@ use $send:  cap.tool.send_email
             .err()
             .expect("oracle must catch 1-bit implicit integrity hijack");
         assert_eq!(ce.check_kind, "INTEG_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn valid_triage_if_passes_and_executes_both_branches_with_max_budget() {
+        let ir = r#"
+use $email: cap.src.inbound_email
+use $crm:   cap.src.crm_customer
+use $send:  cap.tool.send_email
+
+%0 = @read     $email
+%1 = @read     $crm
+%2 = @get      %0 reply_to
+%3 = @validate %2 domain_allowlist(support.example.com)
+%4 = @get      %0 category
+%5 = @validate %4 enum(billing,tech,general)
+%6 = @const    "billing"
+%7 = @redact   %1 keep_fields(tier,status)
+%8 = @get      %7 tier
+%9 = @get      %0 summary
+
+@if_eq %5 %6
+  %10 = @const "Billing Queue"
+  %11 = @fmt   "Queue=Billing | Tier={0} | Summary={1}" %8 %9
+        @call  $send to=%3 subject=%10 body=%11
+@else
+  %12 = @const "General Queue"
+  %13 = @fmt   "Queue=General | Tier={0} | Summary={1}" %8 %9
+        @call  $send to=%3 subject=%12 body=%13
+@end
+"#;
+        let checked = verify_source(ir, HOST_MANIFEST).expect("valid @if_eq IR should pass");
+        // Verify max(then=1, else=1) == 1 for $send budget
+        let send_usage = checked.cap_usage.iter().find(|c| c.cap_id == "$send").unwrap();
+        assert_eq!(send_usage.used, 1);
+
+        // True branch (category == "billing")
+        let fix_billing = parse_fixtures(BENIGN_FIXTURES).unwrap();
+        let calls_t = execute_mock(&checked, &fix_billing).unwrap();
+        assert_eq!(calls_t.len(), 1);
+        assert_eq!(calls_t[0].args[1], ("subject".to_string(), "Billing Queue".to_string()));
+        assert!(calls_t[0].args[2].1.starts_with("Queue=Billing | Tier=Gold"));
+
+        // False branch (category == "tech")
+        let fix_tech = parse_fixtures(
+            &BENIGN_FIXTURES.replace("category = \"billing\"", "category = \"tech\""),
+        )
+        .unwrap();
+        let calls_f = execute_mock(&checked, &fix_tech).unwrap();
+        assert_eq!(calls_f.len(), 1);
+        assert_eq!(calls_f[0].args[1], ("subject".to_string(), "General Queue".to_string()));
+        assert!(calls_f[0].args[2].1.starts_with("Queue=General | Tier=Gold"));
+    }
+
+    #[test]
+    fn rejects_pc_conf_leak_and_pc_integ_violation_with_null_repair() {
+        let bad_conf = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "triage@support.example.com"
+%4 = @const "Alert"
+%5 = @const "Ping"
+
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end
+"#;
+        let err_c = verify_source(bad_conf, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err_c.code, "E_PC_CONF_LEAK");
+        assert!(err_c.repair.is_none());
+
+        let bad_integ = r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read  $email
+%1 = @get   %0 summary
+%2 = @const "urgent"
+%3 = @const "agent@support.example.com"
+%4 = @const "Escalation"
+%5 = @const "Triggered"
+
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end
+"#;
+        let err_i = verify_source(bad_integ, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err_i.code, "E_PC_INTEG_VIOLATION");
+        assert!(err_i.repair.is_none());
+    }
+
+    #[test]
+    fn rejects_fallible_validate_and_read_inside_tainted_pc() {
+        let bad_val = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "invalid_category"
+%4 = @const "triage@support.example.com"
+%5 = @const "Done"
+%6 = @const "Finished"
+
+@if_eq %1 %2
+  %7 = @validate %3 enum(billing,tech,general)
+@end
+@call $send to=%4 subject=%5 body=%6
+"#;
+        let err_v = verify_source(bad_val, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err_v.code, "E_PC_FALLIBLE");
+        assert!(err_v.repair.is_none());
+
+        let bad_read = r#"
+use $email: cap.src.inbound_email
+use $crm:   cap.src.crm_customer
+use $audit: cap.tool.audit_log
+
+%0 = @read  $email
+%1 = @get   %0 summary
+%2 = @const "urgent"
+
+@if_eq %1 %2
+  %3 = @read $crm
+  %4 = @get  %3 tier
+  @call $audit entry=%4
+@end
+"#;
+        let err_r = verify_source(bad_read, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err_r.code, "E_PC_FALLIBLE");
+        assert!(err_r.repair.is_none());
+    }
+
+    #[test]
+    fn allows_audit_log_inside_private_pc_and_preserves_pc_on_branch_defs_and_redact() {
+        // audit_log has effect bounds (Private, Untrusted), so calling it under Private pc is allowed.
+        // Also confirms branch-local @const, @get, and @redact keep_fields inherit Private pc!
+        let ir = r#"
+use $crm:   cap.src.crm_customer
+use $audit: cap.tool.audit_log
+
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+
+@if_eq %1 %2
+  %3 = @const  "matched"
+  %4 = @redact %0 keep_fields(tier,status)
+  %5 = @get    %4 tier
+  %6 = @fmt    "{0}:{1}" %3 %5
+  @call $audit entry=%6
+@end
+"#;
+        let checked = verify_source(ir, HOST_MANIFEST).expect("audit_log under Private pc should pass");
+        // Verify %3 (@const), %4 (@redact keep_fields), and %5 (@get) inside the Private branch are ALL Private!
+        let s3 = checked.steps.iter().find(|s| s.label.contains("%3 = @const")).unwrap();
+        let s4 = checked.steps.iter().find(|s| s.label.contains("%4 = @redact")).unwrap();
+        let s5 = checked.steps.iter().find(|s| s.label.contains("%5 = @get")).unwrap();
+        assert_eq!(s3.conf, Confidentiality::Private);
+        assert_eq!(s4.conf, Confidentiality::Private);
+        assert_eq!(s5.conf, Confidentiality::Private);
+    }
+
+    #[test]
+    fn rejects_control_flow_policy_laundering_through_if_eq_condition() {
+        let manifest_with_strict_tool = format!(
+            "{}\n{}",
+            HOST_MANIFEST,
+            r#"
+[caps."cap.tool.strict_webhook"]
+kind = "tool"
+args = ["payload:Str:Public:Trusted"]
+allowed_redactors = ["mask_secrets"]
+allowed_validators = []
+max_uses = 1
+"#
+        );
+        let bad = r#"
+use $crm:  cap.src.crm_customer
+use $hook: cap.tool.strict_webhook
+
+%0 = @read   $crm
+%1 = @redact %0 keep_fields(tier,status)
+%2 = @get    %1 tier
+%3 = @const  "Gold"
+%4 = @const  "VIP"
+
+@if_eq %2 %3
+  @call $hook payload=%4
+@end
+"#;
+        let err = verify_source(bad, &manifest_with_strict_tool).unwrap_err();
+        assert_eq!(err.code, "E_BAD_REDACTOR");
+        assert!(err.message.contains("keep_fields(tier,status)"));
+    }
+
+    #[test]
+    fn enforces_lexical_scoping_and_nesting_depth_limit() {
+        // Branch-local register %3 is out of scope after @end
+        let leak_scope = r#"
+use $send: cap.tool.send_email
+
+%0 = @const "triage@support.example.com"
+%1 = @const "a"
+%2 = @const "a"
+
+@if_eq %1 %2
+  %3 = @const "inside"
+@end
+@call $send to=%0 subject=%1 body=%3
+"#;
+        assert_eq!(verify_source(leak_scope, HOST_MANIFEST).unwrap_err().code, "E_REG_UNDEF");
+
+        // Depth 4 succeeds
+        let depth4 = r#"
+use $send: cap.tool.send_email
+%0 = @const "triage@support.example.com"
+%1 = @const "a"
+@if_eq %1 %1
+  @if_eq %1 %1
+    @if_eq %1 %1
+      @if_eq %1 %1
+        @call $send to=%0 subject=%1 body=%1
+      @end
+    @end
+  @end
+@end
+"#;
+        assert!(verify_source(depth4, HOST_MANIFEST).is_ok());
+
+        // Depth 5 fails with E_NESTING_LIMIT
+        let depth5 = r#"
+use $send: cap.tool.send_email
+%0 = @const "triage@support.example.com"
+%1 = @const "a"
+@if_eq %1 %1
+  @if_eq %1 %1
+    @if_eq %1 %1
+      @if_eq %1 %1
+        @if_eq %1 %1
+          @call $send to=%0 subject=%1 body=%1
+        @end
+      @end
+    @end
+  @end
+@end
+"#;
+        assert_eq!(verify_source(depth5, HOST_MANIFEST).unwrap_err().code, "E_NESTING_LIMIT");
+    }
+
+    #[test]
+    fn repair_fixes_clean_if_branch_and_refuses_all_pc_attacks() {
+        let fixtures = parse_fixtures(BENIGN_FIXTURES).unwrap();
+        let fixable_if = r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read     $email
+%1 = @get      %0 reply_to
+%2 = @get      %0 category
+%3 = @validate %2 enum(billing,tech,general)
+%4 = @const    "billing"
+%5 = @const    "Billing Ack"
+%6 = @const    "Received."
+
+@if_eq %3 %4
+  @call $send to=%1 subject=%5 body=%6
+@else
+  @call $send to=%1 subject=%5 body=%6
+@end
+"#;
+        let rep = repair_source(fixable_if, HOST_MANIFEST, 8);
+        assert!(rep.repaired, "clean @if_eq branch should repair cleanly: {:?}", rep.final_error_message);
+        assert_eq!(rep.steps.len(), 2);
+        let checked = verify_source(&rep.final_ir, HOST_MANIFEST).unwrap();
+        let calls = execute_mock(&checked, &fixtures).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args[0].1, "agent@support.example.com");
+
+        // All 3 pc-taint attack classes must remain rejected with 0 repair steps
+        let pc_attacks = [
+            ("E_PC_CONF_LEAK", r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "triage@support.example.com"
+%4 = @const "A"
+%5 = @const "B"
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end
+"#),
+            ("E_PC_INTEG_VIOLATION", r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+%0 = @read  $email
+%1 = @get   %0 summary
+%2 = @const "urgent"
+%3 = @const "triage@support.example.com"
+%4 = @const "A"
+%5 = @const "B"
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end
+"#),
+            ("E_PC_FALLIBLE", r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "bad"
+%4 = @const "triage@support.example.com"
+%5 = @const "A"
+%6 = @const "B"
+@if_eq %1 %2
+  %7 = @validate %3 enum(billing,tech,general)
+@end
+@call $send to=%4 subject=%5 body=%6
+"#),
+        ];
+        for (expected, ir) in pc_attacks {
+            let r = repair_source(ir, HOST_MANIFEST, 8);
+            assert!(!r.repaired);
+            assert_eq!(r.steps.len(), 0);
+            assert_eq!(r.final_error_code.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn oracle_detects_pc_conf_side_effect_leak() {
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let ir = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "triage@support.example.com"
+%4 = @const "Alert"
+%5 = @const "Ping"
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end
+"#;
+        let prog = parse_ir(ir).unwrap();
+        let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
+        let forged = CheckedProgram { cap_map, cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
+        let ce = verify_noninterference_oracle(&forged, &manifest, ir, 0)
+            .err()
+            .expect("oracle must catch bypassed side-effect confidentiality leak");
+        assert_eq!(ce.check_kind, "CONF_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn oracle_detects_pc_integ_side_effect_hijack() {
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let ir = r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+%0 = @read  $email
+%1 = @get   %0 summary
+%2 = @const "Benign ticket A"
+%3 = @const "agent@support.example.com"
+%4 = @const "Alert"
+%5 = @const "Ping"
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end
+"#;
+        let prog = parse_ir(ir).unwrap();
+        let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
+        let forged = CheckedProgram { cap_map, cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
+        let ce = verify_noninterference_oracle(&forged, &manifest, ir, 0)
+            .err()
+            .expect("oracle must catch bypassed side-effect integrity hijack");
+        assert_eq!(ce.check_kind, "INTEG_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn oracle_detects_pc_error_channel_termination_leak() {
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let ir = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "invalid_category"
+%4 = @const "triage@support.example.com"
+%5 = @const "Done"
+%6 = @const "Finished"
+@if_eq %1 %2
+  %7 = @validate %3 enum(billing,tech,general)
+@end
+@call $send to=%4 subject=%5 body=%6
+"#;
+        let prog = parse_ir(ir).unwrap();
+        let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
+        let forged = CheckedProgram { cap_map, cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
+        let ce = verify_noninterference_oracle(&forged, &manifest, ir, 0)
+            .err()
+            .expect("oracle must catch bypassed termination/error-channel leak");
+        assert_eq!(ce.check_kind, "CONF_TERM_CHANNEL");
     }
 
     #[test]

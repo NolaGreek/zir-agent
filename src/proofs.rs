@@ -2,7 +2,7 @@ use crate::exec::{
     format_max_out_len, format_single_pass_into_slice, mask_max_out_len, mask_secrets_into_slice,
     parse_placeholder_index, validate_domain_allowlist_bytes,
 };
-use crate::types::{Confidentiality, Integrity, RedactorKind};
+use crate::types::{merge_branch_cap_uses, Confidentiality, Integrity, PcLabels, RedactorKind};
 
 fn any_conf() -> Confidentiality {
     if kani::any() {
@@ -25,6 +25,13 @@ fn any_redactor_kind() -> RedactorKind {
         RedactorKind::StructuralKeepFields
     } else {
         RedactorKind::PatternMaskSecrets
+    }
+}
+
+fn any_pc() -> PcLabels {
+    PcLabels {
+        conf: any_conf(),
+        integ: any_integ(),
     }
 }
 
@@ -145,8 +152,6 @@ fn proof_axis_separation_soundness() {
 }
 
 /// EXHAUSTIVE PROOF 5: Strict delimited-release declassification soundness.
-/// Proves that `RedactorKind::PatternMaskSecrets` can NEVER declassify `Private` data
-/// (always returns `Err`), and only `RedactorKind::StructuralKeepFields` can lower `Private -> Public`.
 #[kani::proof]
 fn proof_redactor_declassification_soundness() {
     let conf = any_conf();
@@ -166,7 +171,6 @@ fn proof_redactor_declassification_soundness() {
         }
     }
 
-    // Combined with @select_eq: a Private condition can NEVER be lowered by PatternMaskSecrets.
     let c_lhs = any_conf();
     let c_rhs = any_conf();
     if c_lhs == Confidentiality::Private || c_rhs == Confidentiality::Private {
@@ -180,7 +184,83 @@ fn proof_redactor_declassification_soundness() {
     }
 }
 
-/// BOUNDED PROOF 6 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// EXHAUSTIVE PROOF 6: Program-counter (`pc`) stack monotonicity, side-effect sink gating,
+/// and Grok's branch-local declassification floor (a `@redact` inside a `Private` `pc`
+/// can never lower confidentiality below `pc.conf`).
+#[kani::proof]
+fn proof_pc_stack_monotonicity_and_sink_soundness() {
+    let parent = any_pc();
+    let lhs_c = any_conf();
+    let rhs_c = any_conf();
+    let lhs_i = any_integ();
+    let rhs_i = any_integ();
+    let eff_c = any_conf();
+    let eff_i = any_integ();
+
+    let child = parent.enter_branch(lhs_c, rhs_c, lhs_i, rhs_i);
+
+    // 1. Monotonicity across nesting: child is always >= parent and >= both condition operands.
+    assert!(child.conf >= parent.conf);
+    assert!(child.conf >= lhs_c && child.conf >= rhs_c);
+    assert!(child.integ >= parent.integ);
+    assert!(child.integ >= lhs_i && child.integ >= rhs_i);
+
+    // 2. Side-effect sink gating soundness:
+    //    If parent or either condition operand exceeds the tool's effect bound, the call is blocked.
+    let conf_blocked = parent.conf.exceeds(eff_c) || lhs_c.exceeds(eff_c) || rhs_c.exceeds(eff_c);
+    let integ_blocked = parent.integ.exceeds(eff_i) || lhs_i.exceeds(eff_i) || rhs_i.exceeds(eff_i);
+    assert_eq!(child.allows_effect(eff_c, eff_i), !conf_blocked && !integ_blocked);
+
+    // 3. Tainted pc guarantees fallible-op gate is active.
+    if child.conf == Confidentiality::Private || child.integ == Integrity::Untrusted {
+        assert!(child.is_tainted());
+    } else {
+        assert!(!child.is_tainted());
+    }
+
+    // 4. Branch-local redaction floor: joining any structural redaction result with `child.conf`
+    //    never lowers confidentiality below `child.conf`.
+    let kind = any_redactor_kind();
+    let src_c = any_conf();
+    if let Ok(base_c) = src_c.apply_redactor(kind) {
+        let final_c = base_c.join(child.conf);
+        assert!(final_c >= child.conf);
+    }
+}
+
+/// EXHAUSTIVE PROOF 7 (over bounded integer domain `0..=100`): Branch-aware capability budget
+/// merging (`max(then_used, else_used)`) is sound and exact for mutually exclusive branches.
+#[kani::proof]
+fn proof_branch_capability_budget_soundness() {
+    let before: usize = kani::any();
+    let then_delta: usize = kani::any();
+    let else_delta: usize = kani::any();
+    let after_delta: usize = kani::any();
+    let max_uses: usize = kani::any();
+
+    kani::assume(before <= 100);
+    kani::assume(then_delta <= 100);
+    kani::assume(else_delta <= 100);
+    kani::assume(after_delta <= 100);
+    kani::assume(max_uses <= 400);
+
+    let then_total_at_end = before + then_delta;
+    let else_total_at_end = before + else_delta;
+    let merged = merge_branch_cap_uses(then_total_at_end, else_total_at_end);
+    let static_total = merged + after_delta;
+
+    // Exact runtime usage on either mutually exclusive path:
+    let runtime_then_path = before + then_delta + after_delta;
+    let runtime_else_path = before + else_delta + after_delta;
+
+    // Static budget check passes iff BOTH mutually exclusive runtime paths stay within max_uses!
+    assert_eq!(
+        static_total <= max_uses,
+        runtime_then_path <= max_uses && runtime_else_path <= max_uses
+    );
+}
+
+/// BOUNDED PROOF 8 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
 /// `validate_domain_allowlist_bytes` never panics or overflows on ANY byte sequence
 /// and returning `true` guarantees printable ASCII, single '@', non-empty local part, and exact domain match.
 #[kani::proof]
@@ -211,7 +291,7 @@ fn proof_validate_domain_allowlist_bounded() {
     }
 }
 
-/// BOUNDED PROOF 7 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// BOUNDED PROOF 9 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
 /// `mask_secrets_into_slice` never panics, always fits within `mask_max_out_len(len)` (<= 20 bytes),
 /// and never leaves raw `sk-`, `SSN-`, or `KEY-` tokens in its output.
 #[kani::proof]
@@ -240,7 +320,7 @@ fn proof_mask_secrets_into_slice_bounded() {
     }
 }
 
-/// BOUNDED PROOF 8 (arbitrary bytes 0x00..=0xFF, len <= 5): zero-allocation proof that
+/// BOUNDED PROOF 10 (arbitrary bytes 0x00..=0xFF, len <= 5): zero-allocation proof that
 /// `format_single_pass_into_slice` never panics or overflows and always fits within
 /// `format_max_out_len(len, max_val_len)` on arbitrary malformed or well-formed templates.
 #[kani::proof]
@@ -258,7 +338,7 @@ fn proof_format_single_pass_template_panic_free() {
     assert!(written <= cap);
 }
 
-/// BOUNDED PROOF 9 (arbitrary bytes 0x00..=0xFF, len <= 8): zero-allocation proof that
+/// BOUNDED PROOF 11 (arbitrary bytes 0x00..=0xFF, len <= 8): zero-allocation proof that
 /// `format_single_pass_into_slice` is strictly immune to second-pass placeholder injection
 /// when substituting arbitrary `v0` into `"{0}"`.
 #[kani::proof]
@@ -278,7 +358,7 @@ fn proof_format_single_pass_no_placeholder_injection() {
     assert_eq!(&out[..written], v0);
 }
 
-/// BOUNDED PROOF 10 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// BOUNDED PROOF 12 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
 /// `parse_placeholder_index` never panics or overflows and returning `Some(_)` guarantees
 /// every input byte is an ASCII decimal digit.
 #[kani::proof]

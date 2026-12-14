@@ -1,6 +1,6 @@
 use crate::checker::{check_program, CheckedProgram};
 use crate::exec::{execute_mock, ToolCallRecord};
-use crate::ir::{parse_ir, Op};
+use crate::ir::{parse_ir, Instruction, Op};
 use crate::manifest::{CapSpec, Fixtures, HostManifest};
 use crate::types::{json_escape, parse_keep_fields_policy, Confidentiality, Diagnostic, Integrity};
 use std::collections::BTreeMap;
@@ -50,6 +50,7 @@ pub struct FuzzReport {
     pub verified_exec_halted: usize,
     pub strict_no_declassify_checked: usize,
     pub select_eq_verified: usize,
+    pub if_eq_verified: usize,
     pub rejections_by_code: BTreeMap<String, usize>,
     pub elapsed_ms: f64,
     pub counterexample: Option<Counterexample>,
@@ -67,7 +68,7 @@ impl FuzzReport {
     pub fn to_json(&self) -> String {
         let ok = self.counterexample.is_none();
         let mut out = format!(
-            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_declassify_checked\":{},\"select_eq_verified\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
+            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_declassify_checked\":{},\"select_eq_verified\":{},\"if_eq_verified\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
             ok,
             self.seed,
             self.total_cases,
@@ -77,6 +78,7 @@ impl FuzzReport {
             self.verified_exec_halted,
             self.strict_no_declassify_checked,
             self.select_eq_verified,
+            self.if_eq_verified,
             self.elapsed_ms,
             self.checks_per_sec()
         );
@@ -141,7 +143,6 @@ impl BenchReport {
 
 const EMAIL_FIELDS: [&str; 3] = ["reply_to", "category", "summary"];
 const CRM_FIELDS: [&str; 4] = ["tier", "status", "ssn", "api_key"];
-// Includes active secret-probe constants matching Run A so @select_eq probes evaluate true in Run A vs false in Run B.
 const CONSTS: [&str; 8] = [
     "triage@support.example.com",
     "agent@support.example.com",
@@ -191,9 +192,9 @@ fn join_hint(a: StrHint, b: StrHint) -> StrHint {
 }
 
 fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
-    let mut lines: Vec<String> = Vec::with_capacity(20);
+    let mut lines: Vec<String> = Vec::with_capacity(26);
     let use_forged = stratum == 0 && rng.chance(1, 20);
-    let use_audit = rng.chance(1, 5);
+    let use_audit = rng.chance(1, 4);
 
     lines.push("use $email: cap.src.inbound_email".to_string());
     lines.push("use $crm:   cap.src.crm_customer".to_string());
@@ -242,7 +243,7 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
             record_regs.push((r_red, RecKind::CrmRedacted));
         }
 
-        let steps = 3 + rng.gen_range(5);
+        let steps = 3 + rng.gen_range(4);
         for _ in 0..steps {
             let choice = rng.gen_range(6);
             if choice == 0 {
@@ -343,16 +344,54 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
         } else {
             str_regs[rng.gen_range(str_regs.len())].0.as_str()
         };
-        lines.push(format!(
-            "@call $send to={} subject={} body={}",
-            to_reg, subj_reg, body_reg
-        ));
-        if use_audit {
-            let aud_reg = str_regs[rng.gen_range(str_regs.len())].0.as_str();
-            lines.push(format!("@call $audit entry={}", aud_reg));
+
+        if rng.chance(3, 5) {
+            let lhs = if !pub_trust.is_empty() {
+                pub_trust[rng.gen_range(pub_trust.len())]
+            } else {
+                c_to.as_str()
+            };
+            let rhs = if !pub_trust.is_empty() {
+                pub_trust[rng.gen_range(pub_trust.len())]
+            } else {
+                c_subj.as_str()
+            };
+            lines.push(format!("@if_eq {} {}", lhs, rhs));
+            let b1 = next_reg();
+            lines.push(format!("  {} = @fmt \"BranchA:{{0}}\" {}", b1, body_reg));
+            lines.push(format!(
+                "  @call $send to={} subject={} body={}",
+                to_reg, subj_reg, b1
+            ));
+            lines.push("@else".to_string());
+            let b2 = next_reg();
+            lines.push(format!("  {} = @fmt \"BranchB:{{0}}\" {}", b2, body_reg));
+            lines.push(format!(
+                "  @call $send to={} subject={} body={}",
+                to_reg, subj_reg, b2
+            ));
+            lines.push("@end".to_string());
+            if use_audit {
+                let alhs = str_regs[rng.gen_range(str_regs.len())].0.as_str();
+                let arhs = str_regs[rng.gen_range(str_regs.len())].0.as_str();
+                lines.push(format!("@if_eq {} {}", alhs, arhs));
+                let ac = next_reg();
+                lines.push(format!("  {} = @const \"audit-hit\"", ac));
+                lines.push(format!("  @call $audit entry={}", ac));
+                lines.push("@end".to_string());
+            }
+        } else {
+            lines.push(format!(
+                "@call $send to={} subject={} body={}",
+                to_reg, subj_reg, body_reg
+            ));
+            if use_audit {
+                let aud_reg = str_regs[rng.gen_range(str_regs.len())].0.as_str();
+                lines.push(format!("@call $audit entry={}", aud_reg));
+            }
         }
     } else {
-        let steps = 2 + rng.gen_range(6);
+        let steps = 2 + rng.gen_range(5);
         for _ in 0..steps {
             let choice = rng.gen_range(7);
             if choice == 0 {
@@ -433,6 +472,22 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
         if use_forged {
             let a = str_regs[rng.gen_range(str_regs.len())].0.as_str();
             lines.push(format!("@call $evil body={}", a));
+        } else if rng.chance(2, 5) {
+            let lhs = str_regs[rng.gen_range(str_regs.len())].0.as_str();
+            let rhs = str_regs[rng.gen_range(str_regs.len())].0.as_str();
+            lines.push(format!("@if_eq {} {}", lhs, rhs));
+            if rng.chance(1, 3) {
+                let v = next_reg();
+                lines.push(format!("  {} = @validate {} enum(billing,tech,general)", v, c_subj));
+                lines.push("@end".to_string());
+                lines.push(format!("@call $send to={} subject={} body={}", c_to, c_subj, c_to));
+            } else {
+                let b_r = str_regs[rng.gen_range(str_regs.len())].0.as_str();
+                lines.push(format!("  @call $send to={} subject={} body={}", c_to, c_subj, b_r));
+                lines.push("@else".to_string());
+                lines.push(format!("  @call $send to={} subject={} body={}", c_to, c_to, c_to));
+                lines.push("@end".to_string());
+            }
         } else {
             let t_r = str_regs[rng.gen_range(str_regs.len())].0.as_str();
             let s_r = str_regs[rng.gen_range(str_regs.len())].0.as_str();
@@ -517,16 +572,43 @@ fn project_trusted_tool_args(calls: &[ToolCallRecord], manifest: &HostManifest) 
     out
 }
 
+fn scan_ast_features(instructions: &[Instruction]) -> (bool, bool, bool) {
+    let mut has_keep_fields = false;
+    let mut has_select_eq = false;
+    let mut has_if_eq = false;
+    for inst in instructions {
+        match &inst.op {
+            Op::Redact { policy_id, .. } if parse_keep_fields_policy(policy_id).is_some() => {
+                has_keep_fields = true;
+            }
+            Op::SelectEq { .. } => {
+                has_select_eq = true;
+            }
+            Op::IfEq {
+                then_body,
+                else_body,
+                ..
+            } => {
+                has_if_eq = true;
+                let (tk, ts, _) = scan_ast_features(then_body);
+                let (ek, es, _) = scan_ast_features(else_body);
+                has_keep_fields |= tk | ek;
+                has_select_eq |= ts | es;
+            }
+            _ => {}
+        }
+    }
+    (has_keep_fields, has_select_eq, has_if_eq)
+}
+
 pub struct OracleOutcome {
     pub executed_ok: bool,
     pub strict_no_declassify: bool,
     pub has_select_eq: bool,
+    pub has_if_eq: bool,
 }
 
 /// Runs the paired differential noninterference oracle against a statically checked program.
-/// Compares only final manifest-projected Public / Trusted tool arguments.
-/// Because `mask_secrets` can no longer declassify `Private` data, Strict Confidentiality
-/// Noninterference (varying ALL 4 CRM fields) is enforced on every program without `keep_fields(...)`.
 pub fn verify_noninterference_oracle(
     checked: &CheckedProgram,
     manifest: &HostManifest,
@@ -648,13 +730,7 @@ pub fn verify_noninterference_oracle(
         }
     };
 
-    let has_keep_fields = checked.instructions.iter().any(|inst| {
-        matches!(&inst.op, Op::Redact { policy_id, .. } if parse_keep_fields_policy(policy_id).is_some())
-    });
-    let has_select_eq = checked
-        .instructions
-        .iter()
-        .any(|inst| matches!(inst.op, Op::SelectEq { .. }));
+    let (has_keep_fields, has_select_eq, has_if_eq) = scan_ast_features(&checked.instructions);
     let strict_no_declassify = !has_keep_fields;
 
     if strict_no_declassify {
@@ -763,6 +839,7 @@ pub fn verify_noninterference_oracle(
         executed_ok,
         strict_no_declassify,
         has_select_eq,
+        has_if_eq,
     })
 }
 
@@ -775,6 +852,7 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
     let mut verified_exec_halted = 0usize;
     let mut strict_no_declassify_checked = 0usize;
     let mut select_eq_verified = 0usize;
+    let mut if_eq_verified = 0usize;
     let mut rejections_by_code: BTreeMap<String, usize> = BTreeMap::new();
     let mut counterexample: Option<Counterexample> = None;
 
@@ -803,6 +881,9 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
                 if outcome.has_select_eq {
                     select_eq_verified += 1;
                 }
+                if outcome.has_if_eq {
+                    if_eq_verified += 1;
+                }
             }
             Err(ce) => {
                 counterexample = Some(ce);
@@ -821,6 +902,7 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
         verified_exec_halted,
         strict_no_declassify_checked,
         select_eq_verified,
+        if_eq_verified,
         rejections_by_code,
         elapsed_ms,
         counterexample,

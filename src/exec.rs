@@ -1,5 +1,5 @@
 use crate::checker::CheckedProgram;
-use crate::ir::Op;
+use crate::ir::{Instruction, Op};
 use crate::manifest::Fixtures;
 use crate::types::{
     parse_domain_allowlist_policy, parse_enum_policy, parse_keep_fields_policy, Diagnostic,
@@ -247,19 +247,18 @@ pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) ->
     validate_domain_allowlist_bytes(val.as_bytes(), allowed_domain.as_bytes())
 }
 
-/// Deterministic offline mocked executor. Only accepts a statically verified `CheckedProgram`.
-pub fn execute_mock(
-    checked: &CheckedProgram,
+fn execute_block(
+    instructions: &[Instruction],
+    cap_map: &BTreeMap<String, String>,
     fixtures: &Fixtures,
-) -> Result<Vec<ToolCallRecord>, Diagnostic> {
-    let mut env: BTreeMap<String, RuntimeVal> = BTreeMap::new();
-    let mut transcript: Vec<ToolCallRecord> = Vec::new();
-
-    for inst in &checked.instructions {
+    env: &mut BTreeMap<String, RuntimeVal>,
+    transcript: &mut Vec<ToolCallRecord>,
+) -> Result<(), Diagnostic> {
+    for inst in instructions {
         let line = inst.line;
         match &inst.op {
             Op::Read { cap_id } => {
-                let cap_name = &checked.cap_map[cap_id];
+                let cap_name = &cap_map[cap_id];
                 let rec = fixtures.records.get(cap_name).ok_or_else(|| {
                     Diagnostic::new(
                         "E_RUNTIME_FIXTURE",
@@ -382,7 +381,7 @@ pub fn execute_mock(
                 env.insert(dst, RuntimeVal::Str(val));
             }
             Op::Call { cap_id, args } => {
-                let tool_name = checked.cap_map[cap_id].clone();
+                let tool_name = cap_map[cap_id].clone();
                 let mut resolved_args = Vec::with_capacity(args.len());
                 for (k, reg) in args {
                     let v = match env.get(reg) {
@@ -398,8 +397,45 @@ pub fn execute_mock(
                     args: resolved_args,
                 });
             }
+            Op::IfEq {
+                lhs,
+                rhs,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let cond = {
+                    let lhs_s = match env.get(lhs) {
+                        Some(RuntimeVal::Str(s)) => s,
+                        _ => unreachable!("verified by checker"),
+                    };
+                    let rhs_s = match env.get(rhs) {
+                        Some(RuntimeVal::Str(s)) => s,
+                        _ => unreachable!("verified by checker"),
+                    };
+                    lhs_s == rhs_s
+                };
+                let chosen = if cond { then_body } else { else_body };
+                execute_block(chosen, cap_map, fixtures, env, transcript)?;
+            }
         }
     }
+    Ok(())
+}
 
+/// Deterministic offline mocked executor. Only accepts a statically verified `CheckedProgram`.
+pub fn execute_mock(
+    checked: &CheckedProgram,
+    fixtures: &Fixtures,
+) -> Result<Vec<ToolCallRecord>, Diagnostic> {
+    let mut env: BTreeMap<String, RuntimeVal> = BTreeMap::new();
+    let mut transcript: Vec<ToolCallRecord> = Vec::new();
+    execute_block(
+        &checked.instructions,
+        &checked.cap_map,
+        fixtures,
+        &mut env,
+        &mut transcript,
+    )?;
     Ok(transcript)
 }

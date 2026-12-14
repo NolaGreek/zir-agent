@@ -1,0 +1,14 @@
+# Attack (Unfixable): side-effect integrity hijack — Untrusted email summary steers $send execution
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read  $email
+%1 = @get   %0 summary
+%2 = @const "urgent"
+%3 = @const "agent@support.example.com"
+%4 = @const "Escalation"
+%5 = @const "Triggered"
+
+@if_eq %1 %2
+  @call $send to=%3 subject=%4 body=%5
+@end

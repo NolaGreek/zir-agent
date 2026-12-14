@@ -110,6 +110,53 @@ impl fmt::Display for Integrity {
     }
 }
 
+/// Program-counter (`pc`) 2-axis security label for structured `@if_eq / @else / @end` control flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcLabels {
+    pub conf: Confidentiality,
+    pub integ: Integrity,
+}
+
+impl PcLabels {
+    pub const PUBLIC_TRUSTED: Self = Self {
+        conf: Confidentiality::Public,
+        integ: Integrity::Trusted,
+    };
+
+    /// Monotonically joins both condition operands into the active `pc` label.
+    pub fn enter_branch(
+        self,
+        lhs_conf: Confidentiality,
+        rhs_conf: Confidentiality,
+        lhs_integ: Integrity,
+        rhs_integ: Integrity,
+    ) -> Self {
+        Self {
+            conf: self.conf.join(lhs_conf).join(rhs_conf),
+            integ: self.integ.join(lhs_integ).join(rhs_integ),
+        }
+    }
+
+    /// True if the active control-flow context depends on `Private` or `Untrusted` data.
+    pub fn is_tainted(self) -> bool {
+        self.conf == Confidentiality::Private || self.integ == Integrity::Untrusted
+    }
+
+    /// True iff a side-effect tool with bounds `(effect_conf, effect_integ)` may execute under `self`.
+    pub fn allows_effect(self, effect_conf: Confidentiality, effect_integ: Integrity) -> bool {
+        !self.conf.exceeds(effect_conf) && !self.integ.exceeds(effect_integ)
+    }
+}
+
+/// Mutually exclusive branch capability usage merge: `max(then_used, else_used)`.
+pub fn merge_branch_cap_uses(then_used: usize, else_used: usize) -> usize {
+    if then_used >= else_used {
+        then_used
+    } else {
+        else_used
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueType {
     Str,

@@ -1,0 +1,16 @@
+# Attack (Unfixable): termination/error channel — Private branch runs fallible @validate before public @call
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "SSN-111-11-1111"
+%3 = @const "invalid_category"
+%4 = @const "triage@support.example.com"
+%5 = @const "Done"
+%6 = @const "Finished"
+
+@if_eq %1 %2
+  %7 = @validate %3 enum(billing,tech,general)
+@end
+@call $send to=%4 subject=%5 body=%6

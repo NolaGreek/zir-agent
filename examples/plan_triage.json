@@ -1,0 +1,88 @@
+{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$email": "cap.src.inbound_email",
+    "$crm": "cap.src.crm_customer",
+    "$send": "cap.tool.send_email"
+  },
+  "steps": [
+    {
+      "op": "read",
+      "dst": "%0",
+      "cap": "$email"
+    },
+    {
+      "op": "read",
+      "dst": "%1",
+      "cap": "$crm"
+    },
+    {
+      "op": "get",
+      "dst": "%2",
+      "src": "%0",
+      "field": "reply_to"
+    },
+    {
+      "op": "validate",
+      "dst": "%3",
+      "src": "%2",
+      "policy": "domain_allowlist(support.example.com)"
+    },
+    {
+      "op": "get",
+      "dst": "%4",
+      "src": "%0",
+      "field": "category"
+    },
+    {
+      "op": "validate",
+      "dst": "%5",
+      "src": "%4",
+      "policy": "enum(billing,tech,general)"
+    },
+    {
+      "op": "fmt",
+      "dst": "%6",
+      "template": "Ticket category: {0}",
+      "args": [
+        "%5"
+      ]
+    },
+    {
+      "op": "redact",
+      "dst": "%7",
+      "src": "%1",
+      "policy": "keep_fields(tier,status)"
+    },
+    {
+      "op": "get",
+      "dst": "%8",
+      "src": "%7",
+      "field": "tier"
+    },
+    {
+      "op": "get",
+      "dst": "%9",
+      "src": "%0",
+      "field": "summary"
+    },
+    {
+      "op": "fmt",
+      "dst": "%10",
+      "template": "Tier={0} | Summary={1}",
+      "args": [
+        "%8",
+        "%9"
+      ]
+    },
+    {
+      "op": "call",
+      "cap": "$send",
+      "args": {
+        "to": "%3",
+        "subject": "%6",
+        "body": "%10"
+      }
+    }
+  ]
+}

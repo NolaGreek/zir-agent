@@ -2,7 +2,14 @@ use crate::exec::{
     format_max_out_len, format_single_pass_into_slice, mask_max_out_len, mask_secrets_into_slice,
     parse_placeholder_index, validate_domain_allowlist_bytes,
 };
+use crate::ir::{MAX_CONTROL_DEPTH, MAX_LOOP_DEPTH};
 use crate::json::{validate_json_syntax_bytes, JsonErrorKind, MAX_JSON_DEPTH};
+use crate::mcp::{
+    outcome_emits_result_field, outcome_sets_is_error, validate_mcp_id_kind,
+    validate_run_plan_fixtures_gate, McpDispatchOutcome, McpIdKind, JSONRPC_INVALID_PARAMS,
+    JSONRPC_INVALID_REQUEST,
+};
+use crate::plan::check_plan_nesting;
 use crate::types::{compute_loop_cap_uses, merge_branch_cap_uses, Confidentiality, Integrity, PcLabels, RedactorKind, MAX_LIST_LEN};
 
 fn any_conf() -> Confidentiality {
@@ -487,4 +494,73 @@ fn proof_list_len_and_elem_pc_soundness() {
         let final_c = base_c.join(child_pc.conf);
         assert!(final_c >= child_pc.conf);
     }
+}
+
+/// EXHAUSTIVE PROOF 17: proves MCP `2026-07-28` request-ID validation, inline-fixture
+/// default-deny gating, and protocol-error vs. policy-denial separation across all enum combinations.
+#[kani::proof]
+fn proof_mcp_id_and_error_classification_soundness() {
+    let id_tag: u8 = kani::any();
+    kani::assume(id_tag < 5);
+    let id_kind = match id_tag {
+        0 => McpIdKind::Missing,
+        1 => McpIdKind::Null,
+        2 => McpIdKind::ValidString,
+        3 => McpIdKind::ValidInt,
+        _ => McpIdKind::InvalidOther,
+    };
+    let id_res = validate_mcp_id_kind(id_kind);
+    match id_kind {
+        McpIdKind::ValidString | McpIdKind::ValidInt => assert_eq!(id_res, Ok(())),
+        _ => assert_eq!(id_res, Err(JSONRPC_INVALID_REQUEST)),
+    }
+
+    let has_req_fix: bool = kani::any();
+    let allow_req_fix: bool = kani::any();
+    let has_host_fix: bool = kani::any();
+    let gate_res = validate_run_plan_fixtures_gate(has_req_fix, allow_req_fix, has_host_fix);
+    if has_req_fix && !allow_req_fix {
+        assert_eq!(gate_res, Err(JSONRPC_INVALID_PARAMS));
+    } else if has_req_fix && allow_req_fix {
+        assert_eq!(gate_res, Ok(true));
+    } else if has_host_fix {
+        assert_eq!(gate_res, Ok(false));
+    } else {
+        assert_eq!(gate_res, Err(JSONRPC_INVALID_PARAMS));
+    }
+
+    let out_tag: u8 = kani::any();
+    kani::assume(out_tag < 3);
+    let outcome = match out_tag {
+        0 => McpDispatchOutcome::ProtocolError(JSONRPC_INVALID_REQUEST),
+        1 => McpDispatchOutcome::PolicyDenied,
+        _ => McpDispatchOutcome::ToolSuccess,
+    };
+    match outcome {
+        McpDispatchOutcome::ProtocolError(_) => {
+            assert!(!outcome_emits_result_field(outcome));
+            assert!(!outcome_sets_is_error(outcome));
+        }
+        McpDispatchOutcome::PolicyDenied => {
+            assert!(outcome_emits_result_field(outcome));
+            assert!(outcome_sets_is_error(outcome));
+        }
+        McpDispatchOutcome::ToolSuccess => {
+            assert!(outcome_emits_result_field(outcome));
+            assert!(!outcome_sets_is_error(outcome));
+        }
+    }
+}
+
+/// EXHAUSTIVE PROOF 18 (over bounded depth domain `0..=10`): proves `check_plan_nesting`
+/// accepts iff `control_depth <= MAX_CONTROL_DEPTH` (4) AND `loop_depth <= MAX_LOOP_DEPTH` (1).
+#[kani::proof]
+fn proof_plan_depth_and_loop_caps_soundness() {
+    let control_depth: usize = kani::any();
+    let loop_depth: usize = kani::any();
+    kani::assume(control_depth <= 10);
+    kani::assume(loop_depth <= 10);
+
+    let expected_ok = control_depth <= MAX_CONTROL_DEPTH && loop_depth <= MAX_LOOP_DEPTH;
+    assert_eq!(check_plan_nesting(control_depth, loop_depth).is_ok(), expected_ok);
 }

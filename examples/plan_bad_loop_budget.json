@@ -1,0 +1,46 @@
+{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$batch": "cap.src.ticket_batch",
+    "$limited": "cap.tool.limited_email"
+  },
+  "steps": [
+    {
+      "op": "read",
+      "dst": "%0",
+      "cap": "$batch"
+    },
+    {
+      "op": "const",
+      "dst": "%1",
+      "value": "triage@support.example.com"
+    },
+    {
+      "op": "const",
+      "dst": "%2",
+      "value": "Batch Alert"
+    },
+    {
+      "op": "for_each",
+      "item": "%item",
+      "list": "%0",
+      "body": [
+        {
+          "op": "get",
+          "dst": "%3",
+          "src": "%item",
+          "field": "summary"
+        },
+        {
+          "op": "call",
+          "cap": "$limited",
+          "args": {
+            "to": "%1",
+            "subject": "%2",
+            "body": "%3"
+          }
+        }
+      ]
+    }
+  ]
+}

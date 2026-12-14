@@ -7,6 +7,8 @@ pub mod fuzz;
 pub mod ir;
 pub mod json;
 pub mod manifest;
+pub mod mcp;
+pub mod plan;
 pub mod repair;
 pub mod types;
 
@@ -27,6 +29,16 @@ pub use json::{
 };
 pub use manifest::{
     parse_fixtures, parse_manifest, ArgPolicy, CapKind, CapSpec, Fixtures, HostManifest,
+};
+pub use mcp::{
+    handle_mcp_request, outcome_emits_result_field, outcome_sets_is_error, validate_mcp_id_kind,
+    validate_run_plan_fixtures_gate, McpConfig, McpDispatchOutcome, McpIdKind,
+    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION,
+};
+pub use plan::{
+    check_plan_nesting, compile_json_plan_value, parse_json_fixtures, parse_json_fixtures_value,
+    parse_json_plan, verify_json_plan, PLAN_SCHEMA_VERSION,
 };
 pub use repair::{
     parse_diagnostic_json, repair_source, ParsedDiagnosticJson, ParsedRepairPayload, RepairReport,
@@ -2012,5 +2024,355 @@ use $send:  cap.tool.send_email
             .err()
             .expect("oracle must catch bypassed Untrusted-length call-count hijack via empty-list IntegB");
         assert_eq!(ce.check_kind, "INTEG_NONINTERFERENCE");
+    }
+
+    const PLAN_TRIAGE_JSON: &str = r#"{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$email": "cap.src.inbound_email",
+    "$crm": "cap.src.crm_customer",
+    "$send": "cap.tool.send_email"
+  },
+  "steps": [
+    {"op": "read", "dst": "%0", "cap": "$email"},
+    {"op": "read", "dst": "%1", "cap": "$crm"},
+    {"op": "get", "dst": "%2", "src": "%0", "field": "reply_to"},
+    {"op": "validate", "dst": "%3", "src": "%2", "policy": "domain_allowlist(support.example.com)"},
+    {"op": "get", "dst": "%4", "src": "%0", "field": "category"},
+    {"op": "validate", "dst": "%5", "src": "%4", "policy": "enum(billing,tech,general)"},
+    {"op": "fmt", "dst": "%6", "template": "Ticket category: {0}", "args": ["%5"]},
+    {"op": "redact", "dst": "%7", "src": "%1", "policy": "keep_fields(tier,status)"},
+    {"op": "get", "dst": "%8", "src": "%7", "field": "tier"},
+    {"op": "get", "dst": "%9", "src": "%0", "field": "summary"},
+    {"op": "fmt", "dst": "%10", "template": "Tier={0} | Summary={1}", "args": ["%8", "%9"]},
+    {"op": "call", "cap": "$send", "args": {"to": "%3", "subject": "%6", "body": "%10"}}
+  ]
+}"#;
+
+    const PLAN_BAD_PC_CONF_JSON: &str = r#"{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$crm": "cap.src.crm_customer",
+    "$send": "cap.tool.send_email"
+  },
+  "steps": [
+    {"op": "read", "dst": "%0", "cap": "$crm"},
+    {"op": "get", "dst": "%1", "src": "%0", "field": "ssn"},
+    {"op": "const", "dst": "%2", "value": "SSN-111-11-1111"},
+    {"op": "const", "dst": "%3", "value": "triage@support.example.com"},
+    {"op": "const", "dst": "%4", "value": "Alert"},
+    {"op": "const", "dst": "%5", "value": "Ping"},
+    {"op": "if_eq", "lhs": "%1", "rhs": "%2", "then": [
+      {"op": "call", "cap": "$send", "args": {"to": "%3", "subject": "%4", "body": "%5"}}
+    ]}
+  ]
+}"#;
+
+    #[test]
+    fn json_plan_matches_zir_verification_and_execution_transcript_parity() {
+        use crate::plan::verify_json_plan;
+
+        let checked_zir = verify_source(VALID_TRIAGE_ZIR, HOST_MANIFEST).unwrap();
+        let checked_json = verify_json_plan(PLAN_TRIAGE_JSON, HOST_MANIFEST).unwrap();
+        let fixtures = parse_fixtures(BENIGN_FIXTURES).unwrap();
+
+        let calls_zir = execute_mock(&checked_zir, &fixtures).unwrap();
+        let calls_json = execute_mock(&checked_json, &fixtures).unwrap();
+        assert_eq!(calls_zir.len(), 1);
+        assert_eq!(calls_json.len(), 1);
+        assert_eq!(calls_zir[0].tool_name, calls_json[0].tool_name);
+        // Compare args as maps since JSON object keys are sorted alphabetically
+        let map_z: BTreeMap<_, _> = calls_zir[0].args.iter().cloned().collect();
+        let map_j: BTreeMap<_, _> = calls_json[0].args.iter().cloned().collect();
+        assert_eq!(map_z, map_j);
+    }
+
+    #[test]
+    fn json_plan_batch_and_json_fixtures_work_end_to_end_and_reject_type_coercion() {
+        use crate::plan::{parse_json_fixtures, verify_json_plan};
+
+        let batch_plan = r#"{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$batch": "cap.src.ticket_batch",
+    "$send": "cap.tool.send_email"
+  },
+  "steps": [
+    {"op": "read", "dst": "%0", "cap": "$batch"},
+    {"op": "const", "dst": "%1", "value": "billing"},
+    {"op": "for_each", "item": "%item", "list": "%0", "body": [
+      {"op": "get", "dst": "%2", "src": "%item", "field": "reply_to"},
+      {"op": "validate", "dst": "%3", "src": "%2", "policy": "domain_allowlist(support.example.com)"},
+      {"op": "get", "dst": "%4", "src": "%item", "field": "category"},
+      {"op": "validate", "dst": "%5", "src": "%4", "policy": "enum(billing,tech,general)"},
+      {"op": "get", "dst": "%6", "src": "%item", "field": "summary"},
+      {"op": "if_eq", "lhs": "%5", "rhs": "%1",
+        "then": [
+          {"op": "const", "dst": "%7", "value": "Billing Queue"},
+          {"op": "call", "cap": "$send", "args": {"to": "%3", "subject": "%7", "body": "%6"}}
+        ],
+        "else": [
+          {"op": "const", "dst": "%8", "value": "General Queue"},
+          {"op": "call", "cap": "$send", "args": {"to": "%3", "subject": "%8", "body": "%6"}}
+        ]
+      }
+    ]}
+  ]
+}"#;
+        let checked = verify_json_plan(batch_plan, BATCH_MANIFEST).unwrap();
+        let json_fix = parse_json_fixtures(r#"{
+  "cap.src.ticket_batch": [
+    {"reply_to": "agent@support.example.com", "category": "billing", "summary": "Invoice 42"},
+    {"reply_to": "triage@support.example.com", "category": "tech", "summary": "VPN timeout"}
+  ]
+}"#).unwrap();
+        let calls = execute_mock(&checked, &json_fix).unwrap();
+        assert_eq!(calls.len(), 2);
+
+        // Reject silent type coercion (numbers, nulls, nested objects inside record fields)
+        for bad_fix in [
+            r#"{"cap.src.inbound_email": {"reply_to": 123}}"#,
+            r#"{"cap.src.inbound_email": {"reply_to": null}}"#,
+            r#"{"cap.src.inbound_email": {"reply_to": {"nested": "x"}}}"#,
+            r#"{"cap.src.ticket_batch": [{"summary": true}]}"#,
+        ] {
+            assert_eq!(
+                parse_json_fixtures(bad_fix).unwrap_err().code,
+                "E_FIXTURE",
+                "must reject non-string fixture field: {}",
+                bad_fix
+            );
+        }
+    }
+
+    #[test]
+    fn json_plan_rejects_unknown_keys_parameter_smuggling_and_nesting_violations() {
+        use crate::plan::verify_json_plan;
+
+        // Smuggling confidentiality / bypass key at root
+        let smuggled_root = r#"{
+  "schema_version": "zir-plan/v1",
+  "confidentiality": "Public",
+  "uses": {},
+  "steps": []
+}"#;
+        assert_eq!(verify_json_plan(smuggled_root, HOST_MANIFEST).unwrap_err().code, "E_PLAN_SCHEMA");
+
+        // Smuggling extra key inside a step
+        let smuggled_step = r#"{
+  "schema_version": "zir-plan/v1",
+  "uses": {"$crm": "cap.src.crm_customer"},
+  "steps": [{"op": "read", "dst": "%0", "cap": "$crm", "confidentiality": "Public"}]
+}"#;
+        assert_eq!(verify_json_plan(smuggled_step, HOST_MANIFEST).unwrap_err().code, "E_PLAN_SCHEMA");
+
+        // Nested for_each inside for_each rejected with E_NESTING_LIMIT
+        let nested_loops = r#"{
+  "schema_version": "zir-plan/v1",
+  "uses": {"$b": "cap.src.ticket_batch", "$a": "cap.tool.audit_log"},
+  "steps": [
+    {"op": "read", "dst": "%0", "cap": "$b"},
+    {"op": "const", "dst": "%1", "value": "x"},
+    {"op": "for_each", "item": "%i", "list": "%0", "body": [
+      {"op": "for_each", "item": "%j", "list": "%0", "body": [
+        {"op": "call", "cap": "$a", "args": {"entry": "%1"}}
+      ]}
+    ]}
+  ]
+}"#;
+        assert_eq!(verify_json_plan(nested_loops, BATCH_MANIFEST).unwrap_err().code, "E_NESTING_LIMIT");
+    }
+
+    #[test]
+    fn mcp_tools_list_is_deterministic_and_has_three_tools() {
+        use crate::json::parse_json;
+        use crate::mcp::{handle_mcp_request, McpConfig};
+
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let resp1 = handle_mcp_request(req, &manifest, None, McpConfig::default());
+        let resp2 = handle_mcp_request(req, &manifest, None, McpConfig::default());
+        assert_eq!(resp1, resp2);
+
+        let parsed = parse_json(&resp1).unwrap();
+        let tools = parsed.as_object().unwrap()["result"].as_object().unwrap()["tools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].as_object().unwrap()["name"].as_str(), Some("zir.check_plan"));
+        assert_eq!(tools[1].as_object().unwrap()["name"].as_str(), Some("zir.inspect_plan"));
+        assert_eq!(tools[2].as_object().unwrap()["name"].as_str(), Some("zir.run_plan"));
+    }
+
+    #[test]
+    fn mcp_enforces_jsonrpc_edge_cases_batch_notifications_null_id_and_duplicate_keys() {
+        use crate::json::parse_json;
+        use crate::mcp::{handle_mcp_request, McpConfig};
+
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let cfg = McpConfig::default();
+
+        // 1. Duplicate keys -> -32700 Parse error
+        let r_dup = parse_json(&handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/list"}"#,
+            &manifest,
+            None,
+            cfg,
+        )).unwrap();
+        assert_eq!(r_dup.as_object().unwrap()["error"].as_object().unwrap()["code"].as_usize(), None);
+        assert_eq!(
+            r_dup.as_object().unwrap()["error"].as_object().unwrap()["code"],
+            crate::json::JsonValue::Number(crate::json::JsonNumber::Int(-32700))
+        );
+
+        // 2. Batch array -> -32600 Invalid Request
+        let r_batch = parse_json(&handle_mcp_request(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#,
+            &manifest,
+            None,
+            cfg,
+        )).unwrap();
+        assert_eq!(
+            r_batch.as_object().unwrap()["error"].as_object().unwrap()["code"],
+            crate::json::JsonValue::Number(crate::json::JsonNumber::Int(-32600))
+        );
+
+        // 3. Notification (missing id) -> -32600
+        let r_notif = parse_json(&handle_mcp_request(
+            r#"{"jsonrpc":"2.0","method":"tools/list"}"#,
+            &manifest,
+            None,
+            cfg,
+        )).unwrap();
+        assert_eq!(
+            r_notif.as_object().unwrap()["error"].as_object().unwrap()["code"],
+            crate::json::JsonValue::Number(crate::json::JsonNumber::Int(-32600))
+        );
+
+        // 4. Null id -> -32600 (forbidden in MCP 2026-07-28)
+        let r_null_id = parse_json(&handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#,
+            &manifest,
+            None,
+            cfg,
+        )).unwrap();
+        assert_eq!(
+            r_null_id.as_object().unwrap()["error"].as_object().unwrap()["code"],
+            crate::json::JsonValue::Number(crate::json::JsonNumber::Int(-32600))
+        );
+
+        // 5. Unknown method -> -32601
+        let r_meth = parse_json(&handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":"req-5","method":"prompts/list"}"#,
+            &manifest,
+            None,
+            cfg,
+        )).unwrap();
+        assert_eq!(
+            r_meth.as_object().unwrap()["error"].as_object().unwrap()["code"],
+            crate::json::JsonValue::Number(crate::json::JsonNumber::Int(-32601))
+        );
+
+        // 6. Unknown tool -> -32602
+        let r_tool = parse_json(&handle_mcp_request(
+            r#"{"jsonrpc":"2.0","id":"req-6","method":"tools/call","params":{"name":"zir.evil","arguments":{}}}"#,
+            &manifest,
+            None,
+            cfg,
+        )).unwrap();
+        assert_eq!(
+            r_tool.as_object().unwrap()["error"].as_object().unwrap()["code"],
+            crate::json::JsonValue::Number(crate::json::JsonNumber::Int(-32602))
+        );
+    }
+
+    #[test]
+    fn mcp_ignores_untrusted_meta_separates_ifc_denials_and_gates_inline_fixtures() {
+        use crate::json::{parse_json, JsonNumber, JsonValue};
+        use crate::mcp::{handle_mcp_request, McpConfig};
+
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let host_fix = parse_fixtures(BENIGN_FIXTURES).unwrap();
+
+        // 1. Valid check_plan + inspect_plan + run_plan (using host fixtures)
+        let check_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"zir.check_plan\",\"arguments\":{{\"plan\":{}}}}}}}",
+            PLAN_TRIAGE_JSON
+        );
+        let check_resp = parse_json(&handle_mcp_request(
+            &check_req,
+            &manifest,
+            Some(&host_fix),
+            McpConfig::default(),
+        )).unwrap();
+        let res_obj = check_resp.as_object().unwrap()["result"].as_object().unwrap();
+        assert_eq!(res_obj["resultType"].as_str(), Some("complete"));
+        assert_eq!(res_obj["isError"], JsonValue::Bool(false));
+        assert_eq!(res_obj["structuredContent"].as_object().unwrap()["ok"], JsonValue::Bool(true));
+
+        let run_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{{\"name\":\"zir.run_plan\",\"arguments\":{{\"plan\":{}}}}}}}",
+            PLAN_TRIAGE_JSON
+        );
+        let run_resp = parse_json(&handle_mcp_request(
+            &run_req,
+            &manifest,
+            Some(&host_fix),
+            McpConfig::default(),
+        )).unwrap();
+        let run_res = run_resp.as_object().unwrap()["result"].as_object().unwrap();
+        assert_eq!(run_res["isError"], JsonValue::Bool(false));
+        let calls = run_res["structuredContent"].as_object().unwrap()["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+
+        // 2. Policy denial with spoofed `_meta`: must return resultType="complete", isError=true, E_PC_CONF_LEAK
+        let bad_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{{\"name\":\"zir.check_plan\",\"_meta\":{{\"trust\":\"admin\",\"allow_private\":true}},\"arguments\":{{\"plan\":{}}}}}}}",
+            PLAN_BAD_PC_CONF_JSON
+        );
+        let bad_resp = parse_json(&handle_mcp_request(
+            &bad_req,
+            &manifest,
+            Some(&host_fix),
+            McpConfig::default(),
+        )).unwrap();
+        let bad_res = bad_resp.as_object().unwrap()["result"].as_object().unwrap();
+        assert_eq!(bad_res["resultType"].as_str(), Some("complete"));
+        assert_eq!(bad_res["isError"], JsonValue::Bool(true));
+        let sc = bad_res["structuredContent"].as_object().unwrap();
+        assert_eq!(sc["code"].as_str(), Some("E_PC_CONF_LEAK"));
+        assert!(sc["repair"].is_null());
+
+        // 3. Inline fixtures MUST be rejected (-32602) when allow_request_fixtures is false (default)
+        let inline_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{{\"name\":\"zir.run_plan\",\"arguments\":{{\"plan\":{},\"fixtures\":{{\"cap.src.inbound_email\":{{\"reply_to\":\"agent@support.example.com\",\"category\":\"billing\",\"summary\":\"Inline\"}},\"cap.src.crm_customer\":{{\"tier\":\"Gold\",\"status\":\"Active\"}}}}}}}}}}",
+            PLAN_TRIAGE_JSON
+        );
+        let blocked_inline = parse_json(&handle_mcp_request(
+            &inline_req,
+            &manifest,
+            Some(&host_fix),
+            McpConfig::default(),
+        )).unwrap();
+        assert_eq!(
+            blocked_inline.as_object().unwrap()["error"].as_object().unwrap()["code"],
+            JsonValue::Number(JsonNumber::Int(-32602))
+        );
+
+        // 4. Inline fixtures succeed ONLY when host explicitly sets allow_request_fixtures = true
+        let allowed_inline = parse_json(&handle_mcp_request(
+            &inline_req,
+            &manifest,
+            None,
+            McpConfig { allow_request_fixtures: true },
+        )).unwrap();
+        let ok_res = allowed_inline.as_object().unwrap()["result"].as_object().unwrap();
+        assert_eq!(ok_res["isError"], JsonValue::Bool(false));
+        let inline_calls = ok_res["structuredContent"].as_object().unwrap()["calls"].as_array().unwrap();
+        assert_eq!(inline_calls.len(), 1);
+        assert_eq!(
+            inline_calls[0].as_object().unwrap()["args"].as_object().unwrap()["body"].as_str(),
+            Some("Tier=Gold | Summary=Inline")
+        );
     }
 }

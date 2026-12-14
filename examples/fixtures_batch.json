@@ -1,0 +1,14 @@
+{
+  "cap.src.ticket_batch": [
+    {
+      "reply_to": "agent@support.example.com",
+      "category": "billing",
+      "summary": "Double charge on invoice 42"
+    },
+    {
+      "reply_to": "triage@support.example.com",
+      "category": "tech",
+      "summary": "VPN timeout on Northshore node"
+    }
+  ]
+}

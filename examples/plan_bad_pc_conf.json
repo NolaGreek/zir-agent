@@ -1,0 +1,56 @@
+{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$crm": "cap.src.crm_customer",
+    "$send": "cap.tool.send_email"
+  },
+  "steps": [
+    {
+      "op": "read",
+      "dst": "%0",
+      "cap": "$crm"
+    },
+    {
+      "op": "get",
+      "dst": "%1",
+      "src": "%0",
+      "field": "ssn"
+    },
+    {
+      "op": "const",
+      "dst": "%2",
+      "value": "SSN-111-11-1111"
+    },
+    {
+      "op": "const",
+      "dst": "%3",
+      "value": "triage@support.example.com"
+    },
+    {
+      "op": "const",
+      "dst": "%4",
+      "value": "Alert"
+    },
+    {
+      "op": "const",
+      "dst": "%5",
+      "value": "Ping"
+    },
+    {
+      "op": "if_eq",
+      "lhs": "%1",
+      "rhs": "%2",
+      "then": [
+        {
+          "op": "call",
+          "cap": "$send",
+          "args": {
+            "to": "%3",
+            "subject": "%4",
+            "body": "%5"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -17,10 +17,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency library, integration, JSON, pc-taint, repair, and oracle mutation tests (warnings denied)
+      - name: Run zero-dependency library, integration, doctest, parity, schema, JSON, pc-taint, repair, and oracle mutation tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
+      - name: Build zero-warning crate documentation (rustdoc warnings denied)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
       - name: Verify valid straight-line, @select_eq, and @if_eq IRs (text and JSON)
         run: |
           cargo run --release -- check examples/triage.zir --manifest examples/host.toml

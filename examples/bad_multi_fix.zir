@@ -1,0 +1,13 @@
+# Fixable (2-step): missing @validate on reply_to AND missing keep_fields(tier,status) on crm
+use $email: cap.src.inbound_email
+use $crm:   cap.src.crm_customer
+use $send:  cap.tool.send_email
+
+%0 = @read  $email
+%1 = @read  $crm
+%2 = @get   %0 reply_to
+%3 = @const "Tier Update"
+%4 = @get   %1 tier
+%5 = @get   %0 summary
+%6 = @fmt   "Tier={0} | Summary={1}" %4 %5
+     @call  $send to=%2 subject=%3 body=%6

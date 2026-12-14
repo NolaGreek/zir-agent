@@ -2,7 +2,7 @@ use crate::ir::{Instruction, Op, Program};
 use crate::manifest::{CapKind, CapSpec, HostManifest};
 use crate::types::{
     parse_domain_allowlist_policy, parse_enum_policy, parse_keep_fields_policy, Confidentiality,
-    Diagnostic, Integrity, RepairHint, ValueType,
+    Diagnostic, Integrity, RedactorKind, RepairHint, ValueType,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +22,8 @@ pub struct RegState {
     pub integ: Integrity,
     pub redacted_by: BTreeSet<String>,
     pub validated_by: BTreeSet<String>,
+    pub private_gets: BTreeSet<(String, String)>,
+    pub unredactable_private: bool,
     pub defined_line: usize,
 }
 
@@ -163,6 +165,80 @@ fn validate_fmt_template(template: &str, arg_count: usize, line: usize) -> Resul
     Ok(())
 }
 
+/// Computes a strictly type-aware, soundness-preserving `RepairHint` for `E_CONF_LEAK`.
+/// Never suggests pattern-based `mask_secrets` for declassifying `Private` data and never
+/// suggests `keep_fields(...)` when a dropped/unapproved field (like `ssn`) or implicit
+/// `@select_eq` secret condition contributed to the leak.
+fn build_conf_repair_hint(
+    st: &RegState,
+    reg_name: &str,
+    cap_id: &str,
+    req_name: &str,
+    allowed_redactors: &[String],
+) -> Option<RepairHint> {
+    match &st.ty {
+        ValueType::Record { .. } => {
+            let structural: Vec<String> = allowed_redactors
+                .iter()
+                .filter(|p| parse_keep_fields_policy(p).is_some())
+                .cloned()
+                .collect();
+            if structural.is_empty() {
+                None
+            } else {
+                Some(RepairHint {
+                    action: "insert_before_call".to_string(),
+                    op: "@redact".to_string(),
+                    target_reg: reg_name.to_string(),
+                    target_cap: Some(cap_id.to_string()),
+                    target_arg: Some(req_name.to_string()),
+                    allowed_policies: structural,
+                })
+            }
+        }
+        ValueType::Str => {
+            if st.unredactable_private || st.private_gets.is_empty() {
+                return None;
+            }
+            let mut source_recs: BTreeSet<&str> = BTreeSet::new();
+            let mut used_fields: BTreeSet<&str> = BTreeSet::new();
+            for (rec_reg, field) in &st.private_gets {
+                source_recs.insert(rec_reg.as_str());
+                used_fields.insert(field.as_str());
+            }
+            if source_recs.len() != 1 {
+                return None;
+            }
+            let rec_reg = (*source_recs.iter().next().unwrap()).to_string();
+            let matching_policies: Vec<String> = allowed_redactors
+                .iter()
+                .filter(|pol| {
+                    if let Some(kept) = parse_keep_fields_policy(pol) {
+                        used_fields
+                            .iter()
+                            .all(|f| kept.iter().any(|k| k == f))
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
+                .collect();
+            if matching_policies.is_empty() {
+                None
+            } else {
+                Some(RepairHint {
+                    action: "redact_source_record".to_string(),
+                    op: "@redact".to_string(),
+                    target_reg: rec_reg,
+                    target_cap: Some(cap_id.to_string()),
+                    target_arg: Some(req_name.to_string()),
+                    allowed_policies: matching_policies,
+                })
+            }
+        }
+    }
+}
+
 pub fn check_program(
     prog: &Program,
     manifest: &HostManifest,
@@ -235,6 +311,8 @@ pub fn check_program(
                     _ => unreachable!(),
                 };
                 let dst = inst.dst.clone().unwrap();
+                let unredactable_private =
+                    conf == Confidentiality::Private && !matches!(out_ty, ValueType::Record { .. });
                 steps.push(CheckedStep {
                     line,
                     label: format!("{} = @read {}", dst, cap_id),
@@ -250,6 +328,8 @@ pub fn check_program(
                         integ,
                         redacted_by: BTreeSet::new(),
                         validated_by: BTreeSet::new(),
+                        private_gets: BTreeSet::new(),
+                        unredactable_private,
                         defined_line: line,
                     },
                 );
@@ -271,6 +351,8 @@ pub fn check_program(
                         integ: Integrity::Trusted,
                         redacted_by: BTreeSet::new(),
                         validated_by: BTreeSet::new(),
+                        private_gets: BTreeSet::new(),
+                        unredactable_private: false,
                         defined_line: line,
                     },
                 );
@@ -307,6 +389,10 @@ pub fn check_program(
                         ));
                     }
                 }
+                let mut private_gets = prev.private_gets;
+                if prev.conf == Confidentiality::Private {
+                    private_gets.insert((src.clone(), field.clone()));
+                }
                 let dst = inst.dst.clone().unwrap();
                 steps.push(CheckedStep {
                     line,
@@ -323,6 +409,8 @@ pub fn check_program(
                         integ: prev.integ,
                         redacted_by: prev.redacted_by,
                         validated_by: prev.validated_by,
+                        private_gets,
+                        unredactable_private: prev.unredactable_private,
                         defined_line: line,
                     },
                 );
@@ -333,6 +421,8 @@ pub fn check_program(
                 let mut integ = Integrity::Trusted;
                 let mut redacted_by = BTreeSet::new();
                 let mut validated_by = BTreeSet::new();
+                let mut private_gets = BTreeSet::new();
+                let mut unredactable_private = false;
 
                 for arg_reg in args {
                     let st = get_reg(&regs, arg_reg, line)?;
@@ -350,6 +440,8 @@ pub fn check_program(
                     integ = integ.join(st.integ);
                     redacted_by.extend(st.redacted_by.iter().cloned());
                     validated_by.extend(st.validated_by.iter().cloned());
+                    private_gets.extend(st.private_gets.iter().cloned());
+                    unredactable_private |= st.unredactable_private;
                 }
 
                 let dst = inst.dst.clone().unwrap();
@@ -374,6 +466,8 @@ pub fn check_program(
                         integ,
                         redacted_by,
                         validated_by,
+                        private_gets,
+                        unredactable_private,
                         defined_line: line,
                     },
                 );
@@ -384,9 +478,6 @@ pub fn check_program(
                 on_true,
                 on_false,
             } => {
-                // Value-level implicit-flow enforcement:
-                // Both comparison operands (lhs, rhs) AND both branch values (on_true, on_false)
-                // contribute via 4-way most-restrictive lattice join + 4-way provenance set union.
                 let st_lhs = get_reg(&regs, lhs, line)?;
                 let st_rhs = get_reg(&regs, rhs, line)?;
                 let st_true = get_reg(&regs, on_true, line)?;
@@ -425,9 +516,15 @@ pub fn check_program(
 
                 let mut redacted_by = BTreeSet::new();
                 let mut validated_by = BTreeSet::new();
+                let mut private_gets = BTreeSet::new();
+                // Any Private confidentiality entering via @select_eq (especially condition lhs/rhs)
+                // cannot be auto-repaired as a simple record projection.
+                let mut unredactable_private = conf == Confidentiality::Private;
                 for st in [st_lhs, st_rhs, st_true, st_false] {
                     redacted_by.extend(st.redacted_by.iter().cloned());
                     validated_by.extend(st.validated_by.iter().cloned());
+                    private_gets.extend(st.private_gets.iter().cloned());
+                    unredactable_private |= st.unredactable_private;
                 }
 
                 let dst = inst.dst.clone().unwrap();
@@ -449,6 +546,8 @@ pub fn check_program(
                         integ,
                         redacted_by,
                         validated_by,
+                        private_gets,
+                        unredactable_private,
                         defined_line: line,
                     },
                 );
@@ -469,7 +568,7 @@ pub fn check_program(
                     ));
                 }
 
-                let out_ty = if let Some(fields) = parse_keep_fields_policy(policy_id) {
+                let (redactor_kind, out_ty) = if let Some(fields) = parse_keep_fields_policy(policy_id) {
                     match &prev.ty {
                         ValueType::Record { allowed_fields } => {
                             let requested: BTreeSet<String> = fields.into_iter().collect();
@@ -487,9 +586,12 @@ pub fn check_program(
                                     }
                                 }
                             }
-                            ValueType::Record {
-                                allowed_fields: Some(requested),
-                            }
+                            (
+                                RedactorKind::StructuralKeepFields,
+                                ValueType::Record {
+                                    allowed_fields: Some(requested),
+                                },
+                            )
                         }
                         other => {
                             return Err(Diagnostic::new(
@@ -513,7 +615,7 @@ pub fn check_program(
                             ),
                         ));
                     }
-                    ValueType::Str
+                    (RedactorKind::PatternMaskSecrets, ValueType::Str)
                 } else {
                     return Err(Diagnostic::new(
                         "E_BAD_REDACTOR",
@@ -525,6 +627,17 @@ pub fn check_program(
                     ));
                 };
 
+                let next_conf = prev.conf.apply_redactor(redactor_kind).map_err(|reason| {
+                    Diagnostic::new(
+                        "E_DECLASSIFY_DENIED",
+                        line,
+                        format!("{} (register '{}')", reason, src),
+                    )
+                    .with_help(
+                        "only structural keep_fields(...) on a Record performs host-approved delimited release; mask_secrets is defense-in-depth scrubbing for already-Public strings only",
+                    )
+                })?;
+
                 let mut redacted_by = prev.redacted_by;
                 redacted_by.insert(policy_id.clone());
 
@@ -533,17 +646,19 @@ pub fn check_program(
                     line,
                     label: format!("{} = @redact {} {}", dst, src, policy_id),
                     ty: out_ty.clone(),
-                    conf: Confidentiality::Public,
+                    conf: next_conf,
                     integ: prev.integ,
                 });
                 regs.insert(
                     dst,
                     RegState {
                         ty: out_ty,
-                        conf: Confidentiality::Public,
+                        conf: next_conf,
                         integ: prev.integ,
                         redacted_by,
                         validated_by: prev.validated_by,
+                        private_gets: BTreeSet::new(),
+                        unredactable_private: false,
                         defined_line: line,
                     },
                 );
@@ -603,6 +718,8 @@ pub fn check_program(
                         integ: Integrity::Trusted,
                         redacted_by: prev.redacted_by,
                         validated_by,
+                        private_gets: prev.private_gets,
+                        unredactable_private: prev.unredactable_private,
                         defined_line: line,
                     },
                 );
@@ -679,21 +796,32 @@ pub fn check_program(
                     }
 
                     if st.conf.exceeds(pol.max_conf) {
-                        let help = if allowed_redactors.is_empty() {
-                            format!(
-                                "tool '{}' has no allowed_redactors in the host manifest; {} data in '{}' cannot be passed to '{}'",
-                                cap_id, st.conf, reg_name, req_name
-                            )
-                        } else {
-                            format!(
-                                "insert '<reg> = @redact {} <policy>' before '@call {} ... {}=<reg>' (allowed redactors: {})",
-                                reg_name,
+                        let repair = build_conf_repair_hint(
+                            st,
+                            reg_name,
+                            cap_id,
+                            req_name,
+                            &allowed_redactors,
+                        );
+                        let help = match &repair {
+                            Some(rh) if rh.action == "redact_source_record" => format!(
+                                "insert '<reg> = @redact {} <policy>' before extracting fields (allowed structural redactors: {})",
+                                rh.target_reg,
+                                rh.allowed_policies.join(", ")
+                            ),
+                            Some(rh) => format!(
+                                "insert '<reg> = @redact {} <policy>' before '@call {} ... {}=<reg>' (allowed structural redactors: {})",
+                                rh.target_reg,
                                 cap_id,
                                 req_name,
-                                allowed_redactors.join(", ")
-                            )
+                                rh.allowed_policies.join(", ")
+                            ),
+                            None => format!(
+                                "no host-approved structural redactor can declassify '{}' for tool '{}' argument '{}' (pattern-based mask_secrets cannot declassify Private values)",
+                                reg_name, cap_id, req_name
+                            ),
                         };
-                        return Err(Diagnostic::new(
+                        let mut diag = Diagnostic::new(
                             "E_CONF_LEAK",
                             line,
                             format!(
@@ -701,21 +829,19 @@ pub fn check_program(
                                 req_name, reg_name, st.conf, cap_id, pol.max_conf
                             ),
                         )
-                        .with_help(help)
-                        .with_repair(RepairHint {
-                            action: "insert_before_call".to_string(),
-                            op: "@redact".to_string(),
-                            target_reg: reg_name.clone(),
-                            target_cap: Some(cap_id.clone()),
-                            allowed_policies: allowed_redactors.clone(),
-                        }));
+                        .with_help(help);
+                        if let Some(rh) = repair {
+                            diag = diag.with_repair(rh);
+                        }
+                        return Err(diag);
                     }
 
                     if st.integ.exceeds(pol.max_integ) {
-                        let help = if allowed_validators.is_empty() {
+                        let type_ok = st.ty == ValueType::Str && !allowed_validators.is_empty();
+                        let help = if !type_ok {
                             format!(
-                                "tool '{}' has no allowed_validators in the host manifest; {} data in '{}' cannot be passed to '{}'",
-                                cap_id, st.integ, reg_name, req_name
+                                "tool '{}' has no type-compatible allowed_validators for {} in '{}'",
+                                cap_id, st.ty, reg_name
                             )
                         } else {
                             format!(
@@ -726,7 +852,7 @@ pub fn check_program(
                                 allowed_validators.join(", ")
                             )
                         };
-                        return Err(Diagnostic::new(
+                        let mut diag = Diagnostic::new(
                             "E_INTEG_VIOLATION",
                             line,
                             format!(
@@ -734,14 +860,18 @@ pub fn check_program(
                                 req_name, reg_name, st.integ, cap_id, pol.max_integ
                             ),
                         )
-                        .with_help(help)
-                        .with_repair(RepairHint {
-                            action: "insert_before_call".to_string(),
-                            op: "@validate".to_string(),
-                            target_reg: reg_name.clone(),
-                            target_cap: Some(cap_id.clone()),
-                            allowed_policies: allowed_validators.clone(),
-                        }));
+                        .with_help(help);
+                        if type_ok {
+                            diag = diag.with_repair(RepairHint {
+                                action: "insert_before_call".to_string(),
+                                op: "@validate".to_string(),
+                                target_reg: reg_name.clone(),
+                                target_cap: Some(cap_id.clone()),
+                                target_arg: Some(req_name.clone()),
+                                allowed_policies: allowed_validators.clone(),
+                            });
+                        }
+                        return Err(diag);
                     }
 
                     if pol.max_conf == Confidentiality::Public {
@@ -763,14 +893,7 @@ pub fn check_program(
                                     } else {
                                         allowed_redactors.join(", ")
                                     }
-                                ))
-                                .with_repair(RepairHint {
-                                    action: "replace_policy".to_string(),
-                                    op: "@redact".to_string(),
-                                    target_reg: reg_name.clone(),
-                                    target_cap: Some(cap_id.clone()),
-                                    allowed_policies: allowed_redactors.clone(),
-                                }));
+                                )));
                             }
                         }
                     }
@@ -794,14 +917,7 @@ pub fn check_program(
                                     } else {
                                         allowed_validators.join(", ")
                                     }
-                                ))
-                                .with_repair(RepairHint {
-                                    action: "replace_policy".to_string(),
-                                    op: "@validate".to_string(),
-                                    target_reg: reg_name.clone(),
-                                    target_cap: Some(cap_id.clone()),
-                                    allowed_policies: allowed_validators.clone(),
-                                }));
+                                )));
                             }
                         }
                     }

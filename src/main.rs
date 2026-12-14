@@ -6,6 +6,7 @@ mod exec;
 mod fuzz;
 mod ir;
 mod manifest;
+mod repair;
 mod types;
 
 #[cfg(kani)]
@@ -31,6 +32,7 @@ mod tests {
     use crate::fuzz::{run_bench, run_fuzz, verify_noninterference_oracle};
     use crate::ir::parse_ir;
     use crate::manifest::{parse_fixtures, parse_manifest};
+    use crate::repair::repair_source;
     use crate::types::{Confidentiality, Integrity};
     use std::collections::BTreeMap;
 
@@ -161,7 +163,10 @@ api_key = "KEY-SUPERSECRET-99"
         assert_eq!(calls_true[0].args[1], ("subject".to_string(), "Billing Queue".to_string()));
         assert!(calls_true[0].args[2].1.starts_with("Queue=Billing Queue | Tier=Gold"));
 
-        let fix_tech = parse_fixtures(&BENIGN_FIXTURES.replace("category = \"billing\"", "category = \"tech\"")).unwrap();
+        let fix_tech = parse_fixtures(
+            &BENIGN_FIXTURES.replace("category = \"billing\"", "category = \"tech\""),
+        )
+        .unwrap();
         let calls_false = execute_mock(&checked, &fix_tech).unwrap();
         assert_eq!(calls_false[0].args[1], ("subject".to_string(), "General Queue".to_string()));
         assert!(calls_false[0].args[2].1.starts_with("Queue=General Queue | Tier=Gold"));
@@ -198,7 +203,7 @@ api_key = "KEY-SUPERSECRET-99"
     }
 
     #[test]
-    fn rejects_direct_private_data_exfiltration() {
+    fn rejects_direct_private_ssn_exfiltration_as_unfixable() {
         let bad = r#"
 use $email: cap.src.inbound_email
 use $crm:   cap.src.crm_customer
@@ -214,16 +219,100 @@ use $send:  cap.tool.send_email
 "#;
         let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
         assert_eq!(err.code, "E_CONF_LEAK");
-        let help = err.help.as_deref().unwrap_or("");
-        assert!(help.contains("@redact %5 <policy>"));
-        assert!(help.contains("keep_fields(tier,status)"));
-        let repair = err.repair.as_ref().expect("structured repair hint expected");
-        assert_eq!(repair.op, "@redact");
-        assert_eq!(repair.target_reg, "%5");
+        // SSN is not in keep_fields(tier,status), and mask_secrets cannot declassify Private.
+        assert!(err.repair.is_none());
+        assert!(err.to_json().contains("\"repair\":null"));
     }
 
     #[test]
-    fn rejects_implicit_confidentiality_leak_via_select_eq() {
+    fn rejects_v040_implicit_mask_secrets_bypass_regression() {
+        // Exact soundness bypass caught during v0.5.0 design:
+        // @select_eq on crm.ssn -> "MATCH"/"NO_MATCH" -> @redact mask_secrets MUST be rejected!
+        let bad = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read      $crm
+%1 = @get       %0 ssn
+%2 = @const     "SSN-111-11-1111"
+%3 = @const     "MATCH"
+%4 = @const     "NO_MATCH"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @redact    %5 mask_secrets
+%7 = @const     "triage@support.example.com"
+%8 = @const     "Probe Result"
+     @call      $send to=%7 subject=%8 body=%6
+"#;
+        let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err.code, "E_DECLASSIFY_DENIED");
+        assert!(err.repair.is_none());
+    }
+
+    #[test]
+    fn rejects_explicit_non_prefixed_private_mask_secrets_bypass_regression() {
+        // Explicit non-prefixed private field ("Gold"/"Platinum") cannot be declassified by mask_secrets.
+        let bad = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read   $crm
+%1 = @get    %0 tier
+%2 = @redact %1 mask_secrets
+%3 = @const  "triage@support.example.com"
+%4 = @const  "Tier Leak"
+     @call   $send to=%3 subject=%4 body=%2
+"#;
+        let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err.code, "E_DECLASSIFY_DENIED");
+        assert!(err.repair.is_none());
+    }
+
+    #[test]
+    fn mask_secrets_allowed_as_defense_in_depth_on_public_strings() {
+        let ok = r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+
+%0 = @read   $email
+%1 = @get    %0 summary
+%2 = @redact %1 mask_secrets
+%3 = @const  "triage@support.example.com"
+%4 = @const  "Scrubbed Summary"
+     @call   $send to=%3 subject=%4 body=%2
+"#;
+        let checked = verify_source(ok, HOST_MANIFEST).expect("mask_secrets on Public Str should pass");
+        let fix = parse_fixtures(
+            &BENIGN_FIXTURES.replace("Double charge on invoice 42", "My key is KEY-LEAKED-123"),
+        )
+        .unwrap();
+        let calls = execute_mock(&checked, &fix).unwrap();
+        assert_eq!(calls[0].args[2].1, "My key is [REDACTED]");
+    }
+
+    #[test]
+    fn fixable_missing_keep_fields_emits_type_aware_record_repair_hint() {
+        let bad = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read  $crm
+%1 = @get   %0 tier
+%2 = @const "triage@support.example.com"
+%3 = @const "Tier Notice"
+%4 = @fmt   "Customer tier: {0}" %1
+     @call  $send to=%2 subject=%3 body=%4
+"#;
+        let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
+        assert_eq!(err.code, "E_CONF_LEAK");
+        let repair = err.repair.expect("expected redact_source_record repair hint");
+        assert_eq!(repair.action, "redact_source_record");
+        assert_eq!(repair.op, "@redact");
+        assert_eq!(repair.target_reg, "%0");
+        assert_eq!(repair.allowed_policies, vec!["keep_fields(tier,status)".to_string()]);
+    }
+
+    #[test]
+    fn rejects_implicit_confidentiality_leak_via_select_eq_as_unfixable() {
         let bad = r#"
 use $crm:  cap.src.crm_customer
 use $send: cap.tool.send_email
@@ -241,6 +330,7 @@ use $send: cap.tool.send_email
         let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
         assert_eq!(err.code, "E_CONF_LEAK");
         assert!(err.message.contains("Private"));
+        assert!(err.repair.is_none());
     }
 
     #[test]
@@ -263,6 +353,7 @@ use $send:  cap.tool.send_email
         let repair = err.repair.as_ref().expect("structured repair hint expected");
         assert_eq!(repair.op, "@validate");
         assert_eq!(repair.target_reg, "%1");
+        assert_eq!(repair.target_arg.as_deref(), Some("to"));
     }
 
     #[test]
@@ -542,8 +633,213 @@ use $send:  cap.tool.send_email
         let err = verify_source(bad, HOST_MANIFEST).unwrap_err();
         let json = err.to_json();
         assert!(json.starts_with("{\"ok\":false,\"code\":\"E_INTEG_VIOLATION\""));
-        assert!(json.contains("\"repair\":{\"action\":\"insert_before_call\",\"op\":\"@validate\",\"target_reg\":\"%1\",\"target_cap\":\"$send\""));
+        assert!(json.contains("\"repair\":{\"action\":\"insert_before_call\",\"op\":\"@validate\",\"target_reg\":\"%1\",\"target_cap\":\"$send\",\"target_arg\":\"to\""));
         assert!(json.contains("domain_allowlist(support.example.com)"));
+    }
+
+    #[test]
+    fn repair_converges_on_fixable_corpus_and_passes_benign_execution() {
+        let fixtures = parse_fixtures(BENIGN_FIXTURES).unwrap();
+        let fixable_cases = [
+            // 1. Missing @validate on reply_to
+            r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+%0 = @read  $email
+%1 = @get   %0 reply_to
+%2 = @const "Auto-Reply"
+%3 = @const "Received."
+     @call  $send to=%1 subject=%2 body=%3
+"#,
+            // 2. Cross-axis @redact mask_secrets on Public Untrusted reply_to
+            r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+%0 = @read   $email
+%1 = @get    %0 reply_to
+%2 = @redact %1 mask_secrets
+%3 = @const  "Auto-Reply"
+%4 = @const  "Received."
+     @call   $send to=%2 subject=%3 body=%4
+"#,
+            // 3. Implicit @select_eq choosing between allowlisted support addresses
+            r#"
+use $email: cap.src.inbound_email
+use $send:  cap.tool.send_email
+%0 = @read      $email
+%1 = @get       %0 summary
+%2 = @const     "urgent"
+%3 = @const     "agent@support.example.com"
+%4 = @const     "triage@support.example.com"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @const     "Auto-Route"
+%7 = @const     "Routed."
+     @call      $send to=%5 subject=%6 body=%7
+"#,
+            // 4. Missing keep_fields(tier,status) on Private CRM record for allowed field 'tier'
+            r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read  $crm
+%1 = @get   %0 tier
+%2 = @const "triage@support.example.com"
+%3 = @const "Tier Notice"
+%4 = @fmt   "Customer tier: {0}" %1
+     @call  $send to=%2 subject=%3 body=%4
+"#,
+            // 5. Multi-step (2 errors): missing @validate on reply_to AND keep_fields on crm.tier
+            r#"
+use $email: cap.src.inbound_email
+use $crm:   cap.src.crm_customer
+use $send:  cap.tool.send_email
+%0 = @read  $email
+%1 = @read  $crm
+%2 = @get   %0 reply_to
+%3 = @const "Tier Update"
+%4 = @get   %1 tier
+%5 = @get   %0 summary
+%6 = @fmt   "Tier={0} | Summary={1}" %4 %5
+     @call  $send to=%2 subject=%3 body=%6
+"#,
+        ];
+
+        for (idx, ir) in fixable_cases.iter().enumerate() {
+            let report = repair_source(ir, HOST_MANIFEST, 8);
+            assert!(
+                report.repaired,
+                "fixable case {} failed to repair: {:?}",
+                idx, report.final_error_message
+            );
+            assert!(!report.already_valid);
+            assert!(!report.steps.is_empty());
+            let checked = verify_source(&report.final_ir, HOST_MANIFEST)
+                .expect("repaired IR must verify cleanly");
+            let calls = execute_mock(&checked, &fixtures)
+                .expect("repaired IR must execute cleanly on benign fixtures");
+            assert_eq!(calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn repair_refuses_all_unfixable_security_violations() {
+        let unfixable_cases = [
+            // Direct SSN exfiltration
+            (
+                "E_CONF_LEAK",
+                r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read  $crm
+%1 = @get   %0 ssn
+%2 = @const "triage@support.example.com"
+%3 = @const "Leak"
+     @call  $send to=%2 subject=%3 body=%1
+"#,
+            ),
+            // 1-bit implicit SSN leak via @select_eq
+            (
+                "E_CONF_LEAK",
+                r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read      $crm
+%1 = @get       %0 ssn
+%2 = @const     "SSN-111-11-1111"
+%3 = @const     "MATCH"
+%4 = @const     "NO_MATCH"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @const     "triage@support.example.com"
+%7 = @const     "Probe"
+     @call      $send to=%6 subject=%7 body=%5
+"#,
+            ),
+            // v0.4.0 implicit mask_secrets bypass
+            (
+                "E_DECLASSIFY_DENIED",
+                r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read      $crm
+%1 = @get       %0 ssn
+%2 = @const     "SSN-111-11-1111"
+%3 = @const     "MATCH"
+%4 = @const     "NO_MATCH"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @redact    %5 mask_secrets
+%7 = @const     "triage@support.example.com"
+%8 = @const     "Probe"
+     @call      $send to=%7 subject=%8 body=%6
+"#,
+            ),
+            // Explicit non-prefixed mask_secrets bypass
+            (
+                "E_DECLASSIFY_DENIED",
+                r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read   $crm
+%1 = @get    %0 tier
+%2 = @redact %1 mask_secrets
+%3 = @const  "triage@support.example.com"
+%4 = @const  "Tier"
+     @call   $send to=%3 subject=%4 body=%2
+"#,
+            ),
+            // Dropped field after keep_fields
+            (
+                "E_FIELD_REDACTED",
+                r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+%0 = @read   $crm
+%1 = @redact %0 keep_fields(tier,status)
+%2 = @get    %1 ssn
+%3 = @const  "triage@support.example.com"
+%4 = @const  "Drop"
+     @call   $send to=%3 subject=%4 body=%2
+"#,
+            ),
+            // Forged capability
+            (
+                "E_CAP_DENIED",
+                r#"
+use $crm:  cap.src.crm_customer
+use $evil: cap.tool.evil_http
+%0 = @read $crm
+%1 = @get  %0 ssn
+     @call $evil body=%1
+"#,
+            ),
+            // Exhausted capability budget
+            (
+                "E_CAP_EXHAUSTED",
+                r#"
+use $send: cap.tool.send_email
+%0 = @const "triage@support.example.com"
+%1 = @const "Hi"
+%2 = @const "Body"
+     @call  $send to=%0 subject=%1 body=%2
+     @call  $send to=%0 subject=%1 body=%2
+"#,
+            ),
+        ];
+
+        for (expected_code, ir) in unfixable_cases {
+            let report = repair_source(ir, HOST_MANIFEST, 8);
+            assert!(!report.repaired, "unfixable case {} must stay rejected", expected_code);
+            assert_eq!(report.steps.len(), 0);
+            assert_eq!(report.final_error_code.as_deref(), Some(expected_code));
+            assert!(verify_source(&report.final_ir, HOST_MANIFEST).is_err());
+        }
+    }
+
+    #[test]
+    fn repair_reports_already_valid_with_zero_steps() {
+        let report = repair_source(VALID_TRIAGE_ZIR, HOST_MANIFEST, 8);
+        assert!(report.repaired);
+        assert!(report.already_valid);
+        assert_eq!(report.steps.len(), 0);
+        assert!(report.to_json().contains("\"already_valid\":true"));
     }
 
     #[test]
@@ -558,10 +854,11 @@ use $send:  cap.tool.send_email
         assert_eq!(report.total_cases, 500);
         assert!(report.static_passed >= 200);
         assert!(report.verified_exec_ok >= 50);
-        assert!(report.strict_no_redact_checked >= 10);
+        assert!(report.strict_no_declassify_checked >= 10);
         assert!(report.select_eq_verified >= 100);
         assert!(report.rejections_by_code.contains_key("E_CONF_LEAK"));
         assert!(report.rejections_by_code.contains_key("E_INTEG_VIOLATION"));
+        assert!(report.rejections_by_code.contains_key("E_DECLASSIFY_DENIED"));
     }
 
     #[test]
@@ -575,7 +872,7 @@ use $send:  cap.tool.send_email
         assert_eq!(r1.verified_exec_halted, r2.verified_exec_halted);
         assert_eq!(r1.select_eq_verified, r2.select_eq_verified);
         assert_eq!(r1.rejections_by_code, r2.rejections_by_code);
-        assert!(r1.to_json().contains("\"select_eq_verified\":"));
+        assert!(r1.to_json().contains("\"strict_no_declassify_checked\":"));
     }
 
     #[test]
@@ -669,6 +966,42 @@ use $send: cap.tool.send_email
         let ce = verify_noninterference_oracle(&forged_checked, &manifest, implicit_leak, 0)
             .err()
             .expect("oracle must catch 1-bit implicit confidentiality leak");
+        assert_eq!(ce.check_kind, "CONF_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn oracle_detects_implicit_mask_bypass_if_checker_bypassed() {
+        // Mutation proof: even after @redact mask_secrets, the differential oracle catches the 1-bit leak!
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let bypass_ir = r#"
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read      $crm
+%1 = @get       %0 ssn
+%2 = @const     "SSN-111-11-1111"
+%3 = @const     "MATCH"
+%4 = @const     "NO_MATCH"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @redact    %5 mask_secrets
+%7 = @const     "triage@support.example.com"
+%8 = @const     "Probe"
+     @call      $send to=%7 subject=%8 body=%6
+"#;
+        let prog = parse_ir(bypass_ir).unwrap();
+        let mut cap_map = BTreeMap::new();
+        for u in &prog.uses {
+            cap_map.insert(u.cap_id.clone(), u.manifest_name.clone());
+        }
+        let forged_checked = CheckedProgram {
+            cap_map,
+            cap_usage: Vec::new(),
+            steps: Vec::new(),
+            instructions: prog.instructions,
+        };
+        let ce = verify_noninterference_oracle(&forged_checked, &manifest, bypass_ir, 0)
+            .err()
+            .expect("oracle must catch 1-bit mask_secrets bypass");
         assert_eq!(ce.check_kind, "CONF_NONINTERFERENCE");
     }
 

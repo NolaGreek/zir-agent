@@ -2,7 +2,7 @@ use crate::exec::{
     format_max_out_len, format_single_pass_into_slice, mask_max_out_len, mask_secrets_into_slice,
     parse_placeholder_index, validate_domain_allowlist_bytes,
 };
-use crate::types::{Confidentiality, Integrity};
+use crate::types::{Confidentiality, Integrity, RedactorKind};
 
 fn any_conf() -> Confidentiality {
     if kani::any() {
@@ -17,6 +17,14 @@ fn any_integ() -> Integrity {
         Integrity::Untrusted
     } else {
         Integrity::Trusted
+    }
+}
+
+fn any_redactor_kind() -> RedactorKind {
+    if kani::any() {
+        RedactorKind::StructuralKeepFields
+    } else {
+        RedactorKind::PatternMaskSecrets
     }
 }
 
@@ -136,10 +144,45 @@ fn proof_axis_separation_soundness() {
     assert_eq!(after_val_conf.exceeds(max_conf), conf.exceeds(max_conf));
 }
 
-/// BOUNDED PROOF 5 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// EXHAUSTIVE PROOF 5: Strict delimited-release declassification soundness.
+/// Proves that `RedactorKind::PatternMaskSecrets` can NEVER declassify `Private` data
+/// (always returns `Err`), and only `RedactorKind::StructuralKeepFields` can lower `Private -> Public`.
+#[kani::proof]
+fn proof_redactor_declassification_soundness() {
+    let conf = any_conf();
+    let kind = any_redactor_kind();
+    let res = conf.apply_redactor(kind);
+
+    match kind {
+        RedactorKind::PatternMaskSecrets => {
+            if conf == Confidentiality::Private {
+                assert!(res.is_err());
+            } else {
+                assert_eq!(res, Ok(Confidentiality::Public));
+            }
+        }
+        RedactorKind::StructuralKeepFields => {
+            assert_eq!(res, Ok(Confidentiality::Public));
+        }
+    }
+
+    // Combined with @select_eq: a Private condition can NEVER be lowered by PatternMaskSecrets.
+    let c_lhs = any_conf();
+    let c_rhs = any_conf();
+    if c_lhs == Confidentiality::Private || c_rhs == Confidentiality::Private {
+        let joined = Confidentiality::join4(
+            c_lhs,
+            c_rhs,
+            Confidentiality::Public,
+            Confidentiality::Public,
+        );
+        assert!(joined.apply_redactor(RedactorKind::PatternMaskSecrets).is_err());
+    }
+}
+
+/// BOUNDED PROOF 6 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
 /// `validate_domain_allowlist_bytes` never panics or overflows on ANY byte sequence
-/// (control chars, whitespace, multi-byte UTF-8, invalid bytes) and returning `true`
-/// mathematically guarantees printable ASCII, single '@', non-empty local part, and exact domain match.
+/// and returning `true` guarantees printable ASCII, single '@', non-empty local part, and exact domain match.
 #[kani::proof]
 #[kani::unwind(8)]
 fn proof_validate_domain_allowlist_bounded() {
@@ -168,7 +211,7 @@ fn proof_validate_domain_allowlist_bounded() {
     }
 }
 
-/// BOUNDED PROOF 6 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// BOUNDED PROOF 7 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
 /// `mask_secrets_into_slice` never panics, always fits within `mask_max_out_len(len)` (<= 20 bytes),
 /// and never leaves raw `sk-`, `SSN-`, or `KEY-` tokens in its output.
 #[kani::proof]
@@ -197,7 +240,7 @@ fn proof_mask_secrets_into_slice_bounded() {
     }
 }
 
-/// BOUNDED PROOF 7 (arbitrary bytes 0x00..=0xFF, len <= 5): zero-allocation proof that
+/// BOUNDED PROOF 8 (arbitrary bytes 0x00..=0xFF, len <= 5): zero-allocation proof that
 /// `format_single_pass_into_slice` never panics or overflows and always fits within
 /// `format_max_out_len(len, max_val_len)` on arbitrary malformed or well-formed templates.
 #[kani::proof]
@@ -215,7 +258,7 @@ fn proof_format_single_pass_template_panic_free() {
     assert!(written <= cap);
 }
 
-/// BOUNDED PROOF 8 (arbitrary bytes 0x00..=0xFF, len <= 8): zero-allocation proof that
+/// BOUNDED PROOF 9 (arbitrary bytes 0x00..=0xFF, len <= 8): zero-allocation proof that
 /// `format_single_pass_into_slice` is strictly immune to second-pass placeholder injection
 /// when substituting arbitrary `v0` into `"{0}"`.
 #[kani::proof]
@@ -235,7 +278,7 @@ fn proof_format_single_pass_no_placeholder_injection() {
     assert_eq!(&out[..written], v0);
 }
 
-/// BOUNDED PROOF 9 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// BOUNDED PROOF 10 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
 /// `parse_placeholder_index` never panics or overflows and returning `Some(_)` guarantees
 /// every input byte is an ASCII decimal digit.
 #[kani::proof]

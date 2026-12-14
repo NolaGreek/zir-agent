@@ -1,0 +1,14 @@
+# Regression (Unfixable): v0.4.0 1-bit implicit bypass via @select_eq + @redact mask_secrets
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read      $crm
+%1 = @get       %0 ssn
+%2 = @const     "SSN-111-11-1111"
+%3 = @const     "MATCH"
+%4 = @const     "NO_MATCH"
+%5 = @select_eq %1 %2 %3 %4
+%6 = @redact    %5 mask_secrets
+%7 = @const     "triage@support.example.com"
+%8 = @const     "Probe Result"
+     @call      $send to=%7 subject=%8 body=%6

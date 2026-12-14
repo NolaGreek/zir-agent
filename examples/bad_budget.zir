@@ -1,0 +1,8 @@
+# Unfixable: exceeds host capability budget (max_uses = 1) on cap.tool.send_email
+use $send: cap.tool.send_email
+
+%0 = @const "triage@support.example.com"
+%1 = @const "Hello"
+%2 = @const "Body"
+     @call  $send to=%0 subject=%1 body=%2
+     @call  $send to=%0 subject=%1 body=%2

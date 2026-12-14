@@ -1,6 +1,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedactorKind {
+    StructuralKeepFields,
+    PatternMaskSecrets,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidentiality {
     Public = 0,
@@ -33,6 +39,21 @@ impl Confidentiality {
 
     pub fn exceeds(self, max_allowed: Self) -> bool {
         self > max_allowed
+    }
+
+    /// Strict delimited-release declassification rule:
+    /// - Structural `keep_fields(...)` performs intentional host-approved field projection (`Private -> Public`).
+    /// - Pattern-based `mask_secrets` is defense-in-depth scrubbing ONLY and can never declassify `Private` data.
+    pub fn apply_redactor(self, kind: RedactorKind) -> Result<Self, &'static str> {
+        match kind {
+            RedactorKind::StructuralKeepFields => Ok(Confidentiality::Public),
+            RedactorKind::PatternMaskSecrets => match self {
+                Confidentiality::Public => Ok(Confidentiality::Public),
+                Confidentiality::Private => {
+                    Err("pattern-based redactor 'mask_secrets' cannot declassify Private data")
+                }
+            },
+        }
     }
 }
 
@@ -142,6 +163,7 @@ pub struct RepairHint {
     pub op: String,
     pub target_reg: String,
     pub target_cap: Option<String>,
+    pub target_arg: Option<String>,
     pub allowed_policies: Vec<String>,
 }
 
@@ -208,6 +230,14 @@ impl Diagnostic {
                     out.push('"');
                 }
                 None => out.push_str(",\"target_cap\":null"),
+            }
+            match &r.target_arg {
+                Some(arg) => {
+                    out.push_str(",\"target_arg\":\"");
+                    out.push_str(&json_escape(arg));
+                    out.push('"');
+                }
+                None => out.push_str(",\"target_arg\":null"),
             }
             out.push_str(",\"allowed_policies\":[");
             for (i, pol) in r.allowed_policies.iter().enumerate() {

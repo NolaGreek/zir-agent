@@ -2,7 +2,7 @@ use crate::checker::{check_program, CheckedProgram};
 use crate::exec::{execute_mock, ToolCallRecord};
 use crate::ir::{parse_ir, Op};
 use crate::manifest::{CapSpec, Fixtures, HostManifest};
-use crate::types::{json_escape, Confidentiality, Diagnostic, Integrity};
+use crate::types::{json_escape, parse_keep_fields_policy, Confidentiality, Diagnostic, Integrity};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -18,7 +18,7 @@ impl SplitMix64 {
     fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
@@ -48,7 +48,7 @@ pub struct FuzzReport {
     pub static_rejected: usize,
     pub verified_exec_ok: usize,
     pub verified_exec_halted: usize,
-    pub strict_no_redact_checked: usize,
+    pub strict_no_declassify_checked: usize,
     pub select_eq_verified: usize,
     pub rejections_by_code: BTreeMap<String, usize>,
     pub elapsed_ms: f64,
@@ -67,7 +67,7 @@ impl FuzzReport {
     pub fn to_json(&self) -> String {
         let ok = self.counterexample.is_none();
         let mut out = format!(
-            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_redact_checked\":{},\"select_eq_verified\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
+            "{{\"ok\":{},\"seed\":{},\"total_cases\":{},\"static_passed\":{},\"static_rejected\":{},\"verified_exec_ok\":{},\"verified_exec_halted\":{},\"strict_no_declassify_checked\":{},\"select_eq_verified\":{},\"elapsed_ms\":{:.3},\"checks_per_sec\":{:.1},\"rejections_by_code\":{{",
             ok,
             self.seed,
             self.total_cases,
@@ -75,7 +75,7 @@ impl FuzzReport {
             self.static_rejected,
             self.verified_exec_ok,
             self.verified_exec_halted,
-            self.strict_no_redact_checked,
+            self.strict_no_declassify_checked,
             self.select_eq_verified,
             self.elapsed_ms,
             self.checks_per_sec()
@@ -141,13 +141,16 @@ impl BenchReport {
 
 const EMAIL_FIELDS: [&str; 3] = ["reply_to", "category", "summary"];
 const CRM_FIELDS: [&str; 4] = ["tier", "status", "ssn", "api_key"];
-const CONSTS: [&str; 6] = [
+// Includes active secret-probe constants matching Run A so @select_eq probes evaluate true in Run A vs false in Run B.
+const CONSTS: [&str; 8] = [
     "triage@support.example.com",
     "agent@support.example.com",
     "billing",
     "Status Update",
-    "prefix:",
-    "note",
+    "SSN-111-11-1111",
+    "KEY-ALPHA-0001",
+    "Gold",
+    "MATCH",
 ];
 const REDACTORS: [&str; 3] = ["keep_fields(tier,status)", "mask_secrets", "fake_redactor"];
 const VALIDATORS: [&str; 3] = [
@@ -228,7 +231,7 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
     lines.push(format!(
         "{} = @const \"{}\"",
         c_subj,
-        CONSTS[2 + rng.gen_range(4)]
+        CONSTS[2 + rng.gen_range(CONSTS.len() - 2)]
     ));
     str_regs.push((c_subj.clone(), StrHint::PubTrust));
 
@@ -266,14 +269,19 @@ fn generate_program(rng: &mut SplitMix64, stratum: usize) -> String {
                 lines.push(format!("{} = @get {} {}", r, rec, fld));
                 str_regs.push((r, hint));
             } else if choice == 1 {
-                let (src, shint) = str_regs[rng.gen_range(str_regs.len())].clone();
+                let pub_regs: Vec<(String, StrHint)> = str_regs
+                    .iter()
+                    .filter(|(_, h)| matches!(h, StrHint::PubTrust | StrHint::PubUntrust))
+                    .cloned()
+                    .collect();
+                let (src, shint) = if !pub_regs.is_empty() && rng.chance(4, 5) {
+                    pub_regs[rng.gen_range(pub_regs.len())].clone()
+                } else {
+                    str_regs[rng.gen_range(str_regs.len())].clone()
+                };
                 let r = next_reg();
                 lines.push(format!("{} = @redact {} mask_secrets", r, src));
-                let nhint = match shint {
-                    StrHint::PubTrust | StrHint::PrivTrust => StrHint::PubTrust,
-                    _ => StrHint::PubUntrust,
-                };
-                str_regs.push((r, nhint));
+                str_regs.push((r, shint));
             } else if choice == 2 {
                 let (src, shint) = str_regs[rng.gen_range(str_regs.len())].clone();
                 let val_pol = VALIDATORS[rng.gen_range(2)];
@@ -511,13 +519,14 @@ fn project_trusted_tool_args(calls: &[ToolCallRecord], manifest: &HostManifest) 
 
 pub struct OracleOutcome {
     pub executed_ok: bool,
-    pub strict_no_redact: bool,
+    pub strict_no_declassify: bool,
     pub has_select_eq: bool,
 }
 
 /// Runs the paired differential noninterference oracle against a statically checked program.
-/// Assumes built-in redactors and validators are deterministic pure functions of their inputs,
-/// and compares only final manifest-projected Public / Trusted tool arguments.
+/// Compares only final manifest-projected Public / Trusted tool arguments.
+/// Because `mask_secrets` can no longer declassify `Private` data, Strict Confidentiality
+/// Noninterference (varying ALL 4 CRM fields) is enforced on every program without `keep_fields(...)`.
 pub fn verify_noninterference_oracle(
     checked: &CheckedProgram,
     manifest: &HostManifest,
@@ -639,17 +648,16 @@ pub fn verify_noninterference_oracle(
         }
     };
 
-    let has_redact = checked
-        .instructions
-        .iter()
-        .any(|inst| matches!(inst.op, Op::Redact { .. }));
+    let has_keep_fields = checked.instructions.iter().any(|inst| {
+        matches!(&inst.op, Op::Redact { policy_id, .. } if parse_keep_fields_policy(policy_id).is_some())
+    });
     let has_select_eq = checked
         .instructions
         .iter()
         .any(|inst| matches!(inst.op, Op::SelectEq { .. }));
-    let strict_no_redact = !has_redact;
+    let strict_no_declassify = !has_keep_fields;
 
-    if strict_no_redact {
+    if strict_no_declassify {
         let res_sb = execute_mock(checked, &fix_conf_strict_b);
         match (&res_a, &res_sb) {
             (Ok(calls_a), Ok(calls_sb)) => {
@@ -660,7 +668,7 @@ pub fn verify_noninterference_oracle(
                         case_index,
                         check_kind: "STRICT_CONF_NONINTERFERENCE",
                         detail: format!(
-                            "program with zero @redact leaked private CRM fields: A={:?} vs StrictB={:?}",
+                            "program with zero structural keep_fields leaked private CRM fields: A={:?} vs StrictB={:?}",
                             pub_a, pub_sb
                         ),
                         program: program_src.to_string(),
@@ -672,7 +680,10 @@ pub fn verify_noninterference_oracle(
                     return Err(Counterexample {
                         case_index,
                         check_kind: "STRICT_CONF_ERROR_CHANNEL",
-                        detail: format!("error divergence without @redact: {} vs {}", e_a.code, e_sb.code),
+                        detail: format!(
+                            "error divergence without keep_fields: {} vs {}",
+                            e_a.code, e_sb.code
+                        ),
                         program: program_src.to_string(),
                     });
                 }
@@ -681,7 +692,8 @@ pub fn verify_noninterference_oracle(
                 return Err(Counterexample {
                     case_index,
                     check_kind: "STRICT_CONF_TERM_CHANNEL",
-                    detail: "termination divergence without @redact across private CRM inputs".to_string(),
+                    detail: "termination divergence without keep_fields across private CRM inputs"
+                        .to_string(),
                     program: program_src.to_string(),
                 });
             }
@@ -749,7 +761,7 @@ pub fn verify_noninterference_oracle(
 
     Ok(OracleOutcome {
         executed_ok,
-        strict_no_redact,
+        strict_no_declassify,
         has_select_eq,
     })
 }
@@ -761,7 +773,7 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
     let mut static_rejected = 0usize;
     let mut verified_exec_ok = 0usize;
     let mut verified_exec_halted = 0usize;
-    let mut strict_no_redact_checked = 0usize;
+    let mut strict_no_declassify_checked = 0usize;
     let mut select_eq_verified = 0usize;
     let mut rejections_by_code: BTreeMap<String, usize> = BTreeMap::new();
     let mut counterexample: Option<Counterexample> = None;
@@ -785,8 +797,8 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
                 } else {
                     verified_exec_halted += 1;
                 }
-                if outcome.strict_no_redact {
-                    strict_no_redact_checked += 1;
+                if outcome.strict_no_declassify {
+                    strict_no_declassify_checked += 1;
                 }
                 if outcome.has_select_eq {
                     select_eq_verified += 1;
@@ -807,7 +819,7 @@ pub fn run_fuzz(manifest: &HostManifest, seed: u64, cases: usize) -> FuzzReport 
         static_rejected,
         verified_exec_ok,
         verified_exec_halted,
-        strict_no_redact_checked,
+        strict_no_declassify_checked,
         select_eq_verified,
         rejections_by_code,
         elapsed_ms,

@@ -1,0 +1,10 @@
+# Regression (Unfixable): explicit non-prefixed Private field bypass via @redact mask_secrets
+use $crm:  cap.src.crm_customer
+use $send: cap.tool.send_email
+
+%0 = @read   $crm
+%1 = @get    %0 tier
+%2 = @redact %1 mask_secrets
+%3 = @const  "triage@support.example.com"
+%4 = @const  "Tier Leak"
+     @call   $send to=%3 subject=%4 body=%2

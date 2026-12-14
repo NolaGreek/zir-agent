@@ -1,6 +1,7 @@
 use crate::exec::execute_mock;
 use crate::fuzz::{run_bench, run_fuzz};
 use crate::manifest::{parse_fixtures, parse_manifest};
+use crate::repair::repair_source;
 use crate::types::{json_escape, Diagnostic};
 use crate::verify_source;
 use std::env;
@@ -18,9 +19,11 @@ struct CliArgs {
     ir_path: Option<String>,
     manifest_path: String,
     fixtures_path: Option<String>,
+    out_path: Option<String>,
     seed: u64,
     cases: usize,
     iterations: usize,
+    max_steps: usize,
     format: OutputFormat,
 }
 
@@ -29,25 +32,31 @@ fn usage() {
     eprintln!("  zir-agent check <pipeline.zir> --manifest <host.toml> [--format text|json]");
     eprintln!("  zir-agent inspect <pipeline.zir> --manifest <host.toml> [--format text|json]");
     eprintln!("  zir-agent run <pipeline.zir> --manifest <host.toml> --fixtures <fixtures.toml> [--format text|json]");
+    eprintln!("  zir-agent repair <pipeline.zir> --manifest <host.toml> [--max-steps <n>] [--out <repaired.zir>] [--format text|json]");
     eprintln!("  zir-agent fuzz --manifest <host.toml> [--seed <u64>] [--cases <n>] [--format text|json]");
     eprintln!("  zir-agent bench <pipeline.zir> --manifest <host.toml> [--fixtures <fixtures.toml>] [--iterations <n>] [--format text|json]");
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if args.len() < 2 {
-        return Err("missing subcommand (expected 'check', 'inspect', 'run', 'fuzz', or 'bench')".to_string());
+        return Err("missing subcommand (expected 'check', 'inspect', 'run', 'repair', 'fuzz', or 'bench')".to_string());
     }
     let cmd = args[1].clone();
-    if !matches!(cmd.as_str(), "check" | "inspect" | "run" | "fuzz" | "bench") {
+    if !matches!(
+        cmd.as_str(),
+        "check" | "inspect" | "run" | "repair" | "fuzz" | "bench"
+    ) {
         return Err(format!("unknown subcommand '{}'", cmd));
     }
 
     let mut ir_path: Option<String> = None;
     let mut manifest_path: Option<String> = None;
     let mut fixtures_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
     let mut seed: u64 = 42;
     let mut cases: usize = 10_000;
     let mut iterations: usize = 5_000;
+    let mut max_steps: usize = 8;
     let mut format = OutputFormat::Text;
 
     let mut i = 2;
@@ -69,6 +78,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             fixtures_path = Some(args[i].clone());
         } else if let Some(val) = a.strip_prefix("--fixtures=") {
             fixtures_path = Some(val.to_string());
+        } else if a == "--out" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected file path after --out".to_string());
+            }
+            out_path = Some(args[i].clone());
+        } else if let Some(val) = a.strip_prefix("--out=") {
+            out_path = Some(val.to_string());
         } else if a == "--seed" {
             i += 1;
             if i >= args.len() {
@@ -105,6 +122,18 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             iterations = val
                 .parse()
                 .map_err(|_| format!("invalid --iterations '{}'", val))?;
+        } else if a == "--max-steps" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected positive integer after --max-steps".to_string());
+            }
+            max_steps = args[i]
+                .parse()
+                .map_err(|_| format!("invalid --max-steps '{}'", args[i]))?;
+        } else if let Some(val) = a.strip_prefix("--max-steps=") {
+            max_steps = val
+                .parse()
+                .map_err(|_| format!("invalid --max-steps '{}'", val))?;
         } else if a == "--format" {
             i += 1;
             if i >= args.len() {
@@ -141,11 +170,17 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if cmd == "run" && fixtures_path.is_none() {
         return Err("missing required --fixtures <fixtures.toml> for 'run' subcommand".to_string());
     }
+    if out_path.is_some() && cmd != "repair" {
+        return Err("--out is only valid with the 'repair' subcommand".to_string());
+    }
     if cmd == "fuzz" && cases == 0 {
         return Err("--cases must be greater than 0".to_string());
     }
     if cmd == "bench" && iterations == 0 {
         return Err("--iterations must be greater than 0".to_string());
+    }
+    if cmd == "repair" && max_steps == 0 {
+        return Err("--max-steps must be greater than 0".to_string());
     }
 
     Ok(CliArgs {
@@ -153,9 +188,11 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         ir_path,
         manifest_path: manifest,
         fixtures_path,
+        out_path,
         seed,
         cases,
         iterations,
+        max_steps,
         format,
     })
 }
@@ -206,11 +243,14 @@ pub fn run() {
                 );
                 println!("    - Verified exec OK:     {}", report.verified_exec_ok);
                 println!("    - Halted identically:   {}", report.verified_exec_halted);
-                println!("    - Strict no-@redact:    {}", report.strict_no_redact_checked);
+                println!(
+                    "    - Strict no-keep_fields:{}",
+                    report.strict_no_declassify_checked
+                );
                 println!("    - With @select_eq:      {}", report.select_eq_verified);
                 println!("  Static rejected:          {}", report.static_rejected);
                 for (code, count) in &report.rejections_by_code {
-                    println!("    - {:<20} {}", code, count);
+                    println!("    - {:<22} {}", code, count);
                 }
                 println!(
                     "  Elapsed:                  {:.2} ms ({:.0} cases/sec)",
@@ -249,6 +289,55 @@ pub fn run() {
             process::exit(1);
         }
     };
+
+    if cli.cmd == "repair" {
+        let report = repair_source(&ir_src, &manifest_src, cli.max_steps);
+        if report.repaired {
+            if let Some(out_file) = &cli.out_path {
+                if let Err(e) = fs::write(out_file, &report.final_ir) {
+                    eprintln!("error: failed to write '{}': {}", out_file, e);
+                    process::exit(1);
+                }
+            }
+        }
+        match cli.format {
+            OutputFormat::Text => {
+                if report.repaired {
+                    if report.already_valid {
+                        println!("OK: {} is already valid (0 repair steps needed)", ir_path);
+                    } else {
+                        println!(
+                            "REPAIRED: {} verified after {} deterministic JSON-driven step(s)",
+                            ir_path,
+                            report.steps.len()
+                        );
+                        for s in &report.steps {
+                            println!(
+                                "  [step {}] {} ({}) -> {}",
+                                s.step, s.error_code, s.action, s.inserted_line
+                            );
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "UNFIXABLE: {} remained rejected after {} step(s) [{}]: {}",
+                        ir_path,
+                        report.steps.len(),
+                        report.final_error_code.as_deref().unwrap_or("E_UNKNOWN"),
+                        report.final_error_message.as_deref().unwrap_or("")
+                    );
+                    process::exit(1);
+                }
+            }
+            OutputFormat::Json => {
+                println!("{}", report.to_json());
+                if !report.repaired {
+                    process::exit(1);
+                }
+            }
+        }
+        return;
+    }
 
     if cli.cmd == "bench" {
         let manifest = match parse_manifest(&manifest_src) {

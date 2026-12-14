@@ -6,17 +6,21 @@ on:
     branches: [main]
     paths:
       - 'Cargo.toml'
+      - 'src/lib.rs'
       - 'src/main.rs'
       - 'src/types.rs'
       - 'src/exec.rs'
+      - 'src/json.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
   pull_request:
     paths:
       - 'Cargo.toml'
+      - 'src/lib.rs'
       - 'src/main.rs'
       - 'src/types.rs'
       - 'src/exec.rs'
+      - 'src/json.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
 
@@ -35,5 +39,5 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
           cargo kani --version
-      - name: Run exhaustive and bounded Kani symbolic proof harnesses
-        run: cargo kani --output-format terse
+      - name: Run exhaustive and bounded Kani symbolic proof harnesses (lib target)
+        run: cargo kani --lib --output-format terse

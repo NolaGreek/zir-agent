@@ -8,6 +8,9 @@ mod ir;
 mod manifest;
 mod types;
 
+#[cfg(kani)]
+mod proofs;
+
 use checker::CheckedProgram;
 use types::Diagnostic;
 
@@ -153,13 +156,11 @@ api_key = "KEY-SUPERSECRET-99"
         assert_eq!(checked.steps[9].conf, Confidentiality::Public);
         assert_eq!(checked.steps[9].integ, Integrity::Trusted);
 
-        // True branch (category == "billing")
         let fix_billing = parse_fixtures(BENIGN_FIXTURES).unwrap();
         let calls_true = execute_mock(&checked, &fix_billing).unwrap();
         assert_eq!(calls_true[0].args[1], ("subject".to_string(), "Billing Queue".to_string()));
         assert!(calls_true[0].args[2].1.starts_with("Queue=Billing Queue | Tier=Gold"));
 
-        // False branch (category == "tech")
         let fix_tech = parse_fixtures(&BENIGN_FIXTURES.replace("category = \"billing\"", "category = \"tech\"")).unwrap();
         let calls_false = execute_mock(&checked, &fix_tech).unwrap();
         assert_eq!(calls_false[0].args[1], ("subject".to_string(), "General Queue".to_string()));
@@ -639,8 +640,6 @@ use $send:  cap.tool.send_email
 
     #[test]
     fn oracle_detects_implicit_confidentiality_leak() {
-        // Mutation proof: bypass checker.rs on a 1-bit implicit secret leak via @select_eq.
-        // Neither "MATCH" nor "NO_MATCH" contains the raw SSN, yet Run A vs Run B diverge!
         let manifest = parse_manifest(HOST_MANIFEST).unwrap();
         let implicit_leak = r#"
 use $crm:  cap.src.crm_customer
@@ -675,7 +674,6 @@ use $send: cap.tool.send_email
 
     #[test]
     fn oracle_detects_implicit_integrity_leak() {
-        // Mutation proof: bypass checker.rs on a 1-bit implicit control-flow hijack via @select_eq.
         let manifest = parse_manifest(HOST_MANIFEST).unwrap();
         let implicit_hijack = r#"
 use $email: cap.src.inbound_email

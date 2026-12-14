@@ -1,8 +1,8 @@
 [package]
 name = "zir-agent"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Zero-dependency 2-axis IFC (Confidentiality + Integrity) SSA verifier with value-level implicit flows, offline mocked executor, and paired noninterference soundness fuzzer"
+description = "Zero-dependency 2-axis IFC SSA verifier with value-level implicit flows, offline mocked executor, paired noninterference fuzzer, and Kani symbolic proofs"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
@@ -10,3 +10,6 @@ name = "zir-agent"
 path = "src/main.rs"
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

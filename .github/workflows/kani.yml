@@ -11,6 +11,8 @@ on:
       - 'src/types.rs'
       - 'src/exec.rs'
       - 'src/json.rs'
+      - 'src/plan.rs'
+      - 'src/mcp.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
   pull_request:
@@ -21,6 +23,8 @@ on:
       - 'src/types.rs'
       - 'src/exec.rs'
       - 'src/json.rs'
+      - 'src/plan.rs'
+      - 'src/mcp.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
 

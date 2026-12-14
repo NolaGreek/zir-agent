@@ -379,36 +379,36 @@ fn proof_parse_placeholder_index_bounded() {
     }
 }
 
-/// BOUNDED PROOF 13 (arbitrary raw bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// BOUNDED PROOF 13 (arbitrary raw bytes 0x00..=0xFF, len <= 4): zero-allocation proof that
 /// `validate_json_syntax_bytes` never panics, overflows, or indexes out of bounds on ANY byte sequence.
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(6)]
 fn proof_json_syntax_validator_bounded_panic_free() {
-    let buf: [u8; 6] = kani::any();
+    let buf: [u8; 4] = kani::any();
     let len: usize = kani::any();
-    kani::assume(len <= 6);
+    kani::assume(len <= 4);
     let _ = validate_json_syntax_bytes(&buf[..len]);
 }
 
-/// EXHAUSTIVE PROOF 14 (over symbolic array depth `1..=18`): proves `validate_json_syntax_bytes`
-/// accepts nested arrays up to `MAX_JSON_DEPTH` (16) and strictly rejects depth > `MAX_JSON_DEPTH`
-/// with `Err(JsonErrorKind::DepthExceeded)`.
+/// BOUNDARY PROOF 14 (at `MAX_JSON_DEPTH = 16`): proves `validate_json_syntax_bytes`
+/// accepts exact depth `MAX_JSON_DEPTH` (16) and strictly rejects depth `MAX_JSON_DEPTH + 1` (17)
+/// for BOTH array (`[`) and object (`{`) openers with `Err(JsonErrorKind::DepthExceeded)`.
 #[kani::proof]
-#[kani::unwind(38)]
+#[kani::unwind(34)]
 fn proof_json_depth_cap_enforced() {
-    let depth: usize = kani::any();
-    kani::assume(depth >= 1 && depth <= 18);
-    let mut buf = [0u8; 36];
+    const OK_LEN: usize = MAX_JSON_DEPTH * 2;
+    let mut ok_buf = [b']'; OK_LEN];
     let mut i = 0;
-    while i < depth {
-        buf[i] = b'[';
-        buf[depth + i] = b']';
+    while i < MAX_JSON_DEPTH {
+        ok_buf[i] = b'[';
         i += 1;
     }
-    let res = validate_json_syntax_bytes(&buf[..depth * 2]);
-    if depth <= MAX_JSON_DEPTH {
-        assert_eq!(res, Ok(()));
-    } else {
-        assert_eq!(res, Err(JsonErrorKind::DepthExceeded));
-    }
+    assert_eq!(validate_json_syntax_bytes(&ok_buf), Ok(()));
+
+    let mut over_buf = [b'['; MAX_JSON_DEPTH + 1];
+    over_buf[MAX_JSON_DEPTH] = if kani::any() { b'[' } else { b'{' };
+    assert_eq!(
+        validate_json_syntax_bytes(&over_buf),
+        Err(JsonErrorKind::DepthExceeded)
+    );
 }

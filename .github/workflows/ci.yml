@@ -94,6 +94,26 @@ jobs:
           ! cargo run --release -- repair examples/bad_loop_budget.zir --manifest examples/host_batch.toml
           ! cargo run --release -- repair examples/bad_loop_len_conf_leak.zir --manifest examples/host_batch.toml
           ! cargo run --release -- repair examples/bad_loop_len_integ_hijack.zir --manifest examples/host_batch.toml
+      - name: Verify strict JSON tool plans, JSON fixtures, and stateless MCP 2026-07-28 stdio policy gate
+        run: |
+          cargo run --release -- check --plan examples/plan_triage.json --manifest examples/host.toml
+          cargo run --release -- inspect --plan examples/plan_triage.json --manifest examples/host.toml --format json
+          cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
+          cargo run --release -- check --plan examples/plan_triage_batch.json --manifest examples/host_batch.toml
+          cargo run --release -- run --plan examples/plan_triage_batch.json --manifest examples/host_batch.toml --json-fixtures examples/fixtures_batch.json
+          ! cargo run --release -- check --plan examples/plan_bad_pc_conf.json --manifest examples/host.toml
+          ! cargo run --release -- check --plan examples/plan_bad_loop_budget.json --manifest examples/host_batch.toml
+          cargo run --release -- mcp-stdio --manifest examples/host.toml --fixtures examples/fixtures_benign.toml < examples/mcp_session.jsonl > /tmp/mcp_out.jsonl
+          cat /tmp/mcp_out.jsonl
+          test "$(wc -l < /tmp/mcp_out.jsonl)" -eq 8
+          grep -q '"id":1,"result":{"protocolVersion":"2026-07-28"' /tmp/mcp_out.jsonl
+          grep -q '"id":2,"result":{"resultType":"complete".*"isError":false' /tmp/mcp_out.jsonl
+          grep -q '"id":3,"result":{"resultType":"complete".*"calls":\[{"cap_id":"\$send"' /tmp/mcp_out.jsonl
+          grep -q '"id":4,"result":{"resultType":"complete".*"E_PC_CONF_LEAK".*"isError":true' /tmp/mcp_out.jsonl
+          grep -q '"id":5,"error":{"code":-32602' /tmp/mcp_out.jsonl
+          grep -q '"id":6,"error":{"code":-32602' /tmp/mcp_out.jsonl
+          grep -q '"id":null,"error":{"code":-32600' /tmp/mcp_out.jsonl
+          grep -q '"id":null,"error":{"code":-32700' /tmp/mcp_out.jsonl
       - name: Run 10,000-case paired noninterference soundness fuzzer with @if_eq and secret probes
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000

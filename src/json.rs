@@ -170,8 +170,6 @@ pub fn validate_json_syntax_bytes(bytes: &[u8]) -> Result<(), JsonErrorKind> {
     const STR_SURR_BS: u8 = 7;
     const STR_SURR_U: u8 = 8;
     const STR_SURR_U0: u8 = 9;
-    const STR_SURR_U1: u8 = 10;
-    const STR_SURR_U2: u8 = 11;
     const STR_SURR_U3: u8 = 12;
     const STR_UTF8_CONT1: u8 = 13;
     const STR_UTF8_CONT2: u8 = 14;

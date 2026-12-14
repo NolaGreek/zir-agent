@@ -268,7 +268,7 @@ fn execute_block(
                             "E_RUNTIME_FIXTURE",
                             line,
                             format!(
-                                "missing list fixture [[fixtures.\"{}\"]] (or empty '"{}" = []')",
+                                "missing list fixture [[fixtures.\"{}\"]] (or empty '\"{}\" = []')",
                                 cap_name, cap_name
                             ),
                         )

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 enum RuntimeVal {
     Str(String),
     Record(BTreeMap<String, String>),
+    ListRecord(Vec<BTreeMap<String, String>>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +251,7 @@ pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) ->
 fn execute_block(
     instructions: &[Instruction],
     cap_map: &BTreeMap<String, String>,
+    list_max_lens: &BTreeMap<String, usize>,
     fixtures: &Fixtures,
     env: &mut BTreeMap<String, RuntimeVal>,
     transcript: &mut Vec<ToolCallRecord>,
@@ -259,15 +261,41 @@ fn execute_block(
         match &inst.op {
             Op::Read { cap_id } => {
                 let cap_name = &cap_map[cap_id];
-                let rec = fixtures.records.get(cap_name).ok_or_else(|| {
-                    Diagnostic::new(
-                        "E_RUNTIME_FIXTURE",
-                        line,
-                        format!("missing fixture section [fixtures.\"{}\"]", cap_name),
-                    )
-                })?;
                 let dst = inst.dst.clone().unwrap();
-                env.insert(dst, RuntimeVal::Record(rec.clone()));
+                if let Some(&max_len) = list_max_lens.get(cap_id) {
+                    let items = fixtures.lists.get(cap_name).ok_or_else(|| {
+                        Diagnostic::new(
+                            "E_RUNTIME_FIXTURE",
+                            line,
+                            format!(
+                                "missing list fixture [[fixtures.\"{}\"]] (or empty '"{}" = []')",
+                                cap_name, cap_name
+                            ),
+                        )
+                    })?;
+                    if items.len() > max_len {
+                        return Err(Diagnostic::new(
+                            "E_RUNTIME_LIST_LEN",
+                            line,
+                            format!(
+                                "list fixture '{}' has {} item(s), exceeding host max_len = {}",
+                                cap_name,
+                                items.len(),
+                                max_len
+                            ),
+                        ));
+                    }
+                    env.insert(dst, RuntimeVal::ListRecord(items.clone()));
+                } else {
+                    let rec = fixtures.records.get(cap_name).ok_or_else(|| {
+                        Diagnostic::new(
+                            "E_RUNTIME_FIXTURE",
+                            line,
+                            format!("missing fixture section [fixtures.\"{}\"]", cap_name),
+                        )
+                    })?;
+                    env.insert(dst, RuntimeVal::Record(rec.clone()));
+                }
             }
             Op::Const { value } => {
                 let dst = inst.dst.clone().unwrap();
@@ -387,6 +415,7 @@ fn execute_block(
                     let v = match env.get(reg) {
                         Some(RuntimeVal::Str(s)) => s.clone(),
                         Some(RuntimeVal::Record(map)) => format!("{:?}", map),
+                        Some(RuntimeVal::ListRecord(list)) => format!("{:?}", list),
                         None => unreachable!("verified by checker"),
                     };
                     resolved_args.push((k.clone(), v));
@@ -416,7 +445,24 @@ fn execute_block(
                     lhs_s == rhs_s
                 };
                 let chosen = if cond { then_body } else { else_body };
-                execute_block(chosen, cap_map, fixtures, env, transcript)?;
+                execute_block(chosen, cap_map, list_max_lens, fixtures, env, transcript)?;
+            }
+            Op::ForEach {
+                item_reg,
+                list_reg,
+                body,
+            } => {
+                let items = match env.get(list_reg) {
+                    Some(RuntimeVal::ListRecord(v)) => v.clone(),
+                    _ => unreachable!("verified by checker"),
+                };
+                // Empty lists skip the loop body completely (0 iterations, 0 tool calls).
+                // Each iteration executes in an isolated lexical clone of `env`.
+                for item in items {
+                    let mut loop_env = env.clone();
+                    loop_env.insert(item_reg.clone(), RuntimeVal::Record(item));
+                    execute_block(body, cap_map, list_max_lens, fixtures, &mut loop_env, transcript)?;
+                }
             }
         }
     }
@@ -433,6 +479,7 @@ pub fn execute_mock(
     execute_block(
         &checked.instructions,
         &checked.cap_map,
+        &checked.list_max_lens,
         fixtures,
         &mut env,
         &mut transcript,

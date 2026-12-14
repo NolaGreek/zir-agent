@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+pub const MAX_LIST_LEN: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedactorKind {
     StructuralKeepFields,
@@ -110,7 +112,8 @@ impl fmt::Display for Integrity {
     }
 }
 
-/// Program-counter (`pc`) 2-axis security label for structured `@if_eq / @else / @end` control flow.
+/// Program-counter (`pc`) 2-axis security label for structured `@if_eq / @else / @end`
+/// and statically bounded `@for_each` control flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcLabels {
     pub conf: Confidentiality,
@@ -137,6 +140,14 @@ impl PcLabels {
         }
     }
 
+    /// Monotonically joins a `List<Record>` container's length labels into the active `pc` label.
+    pub fn enter_loop(self, len_conf: Confidentiality, len_integ: Integrity) -> Self {
+        Self {
+            conf: self.conf.join(len_conf),
+            integ: self.integ.join(len_integ),
+        }
+    }
+
     /// True if the active control-flow context depends on `Private` or `Untrusted` data.
     pub fn is_tainted(self) -> bool {
         self.conf == Confidentiality::Private || self.integ == Integrity::Untrusted
@@ -157,11 +168,25 @@ pub fn merge_branch_cap_uses(then_used: usize, else_used: usize) -> usize {
     }
 }
 
+/// Overflow-safe static capability usage across a statically bounded `@for_each` loop:
+/// `before + max_len * (body_end - before)`.
+/// Returns `None` on arithmetic overflow or if `body_end < before`.
+pub fn compute_loop_cap_uses(before: usize, body_end: usize, max_len: usize) -> Option<usize> {
+    let body_delta = body_end.checked_sub(before)?;
+    let scaled = body_delta.checked_mul(max_len)?;
+    before.checked_add(scaled)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueType {
     Str,
     Record {
         allowed_fields: Option<BTreeSet<String>>,
+    },
+    ListRecord {
+        max_len: usize,
+        elem_conf: Confidentiality,
+        elem_integ: Integrity,
     },
 }
 
@@ -172,8 +197,13 @@ impl ValueType {
             "Record" => Ok(ValueType::Record {
                 allowed_fields: None,
             }),
+            "List<Record>" => Ok(ValueType::ListRecord {
+                max_len: 1,
+                elem_conf: Confidentiality::Public,
+                elem_integ: Integrity::Trusted,
+            }),
             other => Err(format!(
-                "unsupported type '{}'; expected 'Str' or 'Record'",
+                "unsupported type '{}'; expected 'Str', 'Record', or 'List<Record>'",
                 other
             )),
         }
@@ -182,7 +212,9 @@ impl ValueType {
     pub fn matches_arg_type(&self, expected: &ValueType) -> bool {
         matches!(
             (self, expected),
-            (ValueType::Str, ValueType::Str) | (ValueType::Record { .. }, ValueType::Record { .. })
+            (ValueType::Str, ValueType::Str)
+                | (ValueType::Record { .. }, ValueType::Record { .. })
+                | (ValueType::ListRecord { .. }, ValueType::ListRecord { .. })
         )
     }
 }
@@ -200,6 +232,11 @@ impl fmt::Display for ValueType {
                 let list: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
                 write!(f, "Record[{}]", list.join(","))
             }
+            ValueType::ListRecord {
+                max_len,
+                elem_conf,
+                elem_integ,
+            } => write!(f, "List<Record>[max={},{}/{}]", max_len, elem_conf, elem_integ),
         }
     }
 }

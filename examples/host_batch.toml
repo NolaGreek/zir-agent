@@ -1,0 +1,48 @@
+# Host capability policy manifest for bounded batch workflows (v0.8.0)
+
+[caps."cap.src.ticket_batch"]
+kind = "source"
+type = "List<Record>"
+max_len = 4
+confidentiality = "Public"
+integrity = "Trusted"
+elem_confidentiality = "Public"
+elem_integrity = "Untrusted"
+max_uses = 1
+
+[caps."cap.src.secret_batch"]
+kind = "source"
+type = "List<Record>"
+max_len = 4
+confidentiality = "Private"
+integrity = "Trusted"
+max_uses = 1
+
+[caps."cap.src.untrusted_batch"]
+kind = "source"
+type = "List<Record>"
+max_len = 4
+confidentiality = "Public"
+integrity = "Untrusted"
+max_uses = 1
+
+[caps."cap.tool.send_email"]
+kind = "tool"
+args = ["to:Str:Public:Trusted", "subject:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+allowed_redactors = ["keep_fields(tier,status)", "mask_secrets"]
+allowed_validators = ["domain_allowlist(support.example.com)", "enum(billing,tech,general)"]
+max_uses = 4
+
+[caps."cap.tool.limited_email"]
+kind = "tool"
+args = ["to:Str:Public:Trusted", "subject:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+allowed_redactors = ["keep_fields(tier,status)", "mask_secrets"]
+allowed_validators = ["domain_allowlist(support.example.com)", "enum(billing,tech,general)"]
+max_uses = 2
+
+[caps."cap.tool.audit_log"]
+kind = "tool"
+args = ["entry:Str:Private:Untrusted"]
+allowed_redactors = []
+allowed_validators = []
+max_uses = 8

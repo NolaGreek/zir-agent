@@ -1,7 +1,7 @@
 use crate::ir::{Instruction, Op, Program};
 use crate::manifest::{ArgPolicy, CapKind, CapSpec, HostManifest};
 use crate::types::{
-    merge_branch_cap_uses, parse_domain_allowlist_policy, parse_enum_policy,
+    compute_loop_cap_uses, merge_branch_cap_uses, parse_domain_allowlist_policy, parse_enum_policy,
     parse_keep_fields_policy, Confidentiality, Diagnostic, Integrity, PcLabels, RedactorKind,
     RepairHint, ValueType,
 };
@@ -60,6 +60,20 @@ impl PcFrame {
             validated_by,
         }
     }
+
+    fn enter_loop(&self, list_st: &RegState) -> Self {
+        let mut redacted_by = self.redacted_by.clone();
+        redacted_by.extend(list_st.redacted_by.iter().cloned());
+
+        let mut validated_by = self.validated_by.clone();
+        validated_by.extend(list_st.validated_by.iter().cloned());
+
+        Self {
+            labels: self.labels.enter_loop(list_st.conf, list_st.integ),
+            redacted_by,
+            validated_by,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +88,7 @@ pub struct CheckedStep {
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub cap_map: BTreeMap<String, String>,
+    pub list_max_lens: BTreeMap<String, usize>,
     pub cap_usage: Vec<CapUsage>,
     pub steps: Vec<CheckedStep>,
     pub instructions: Vec<Instruction>,
@@ -248,6 +263,7 @@ fn build_conf_repair_hint(
                 })
             }
         }
+        ValueType::ListRecord { .. } => None,
         ValueType::Str => {
             if st.unredactable_private || st.private_gets.is_empty() {
                 return None;
@@ -1152,6 +1168,119 @@ fn check_block(
                     cap.used = merge_branch_cap_uses(t_used, e_used);
                 }
             }
+            Op::ForEach {
+                item_reg,
+                list_reg,
+                body,
+            } => {
+                let list_st = get_reg(regs, list_reg, line)?.clone();
+                let (max_len, elem_conf, elem_integ) = match list_st.ty {
+                    ValueType::ListRecord {
+                        max_len,
+                        elem_conf,
+                        elem_integ,
+                    } => (max_len, elem_conf, elem_integ),
+                    other => {
+                        return Err(Diagnostic::new(
+                            "E_TYPE_MISMATCH",
+                            line,
+                            format!(
+                                "@for_each requires a List<Record> register, but '{}' has type {}",
+                                list_reg, other
+                            ),
+                        ));
+                    }
+                };
+
+                if let Some(&prev_line) = global_defs.get(item_reg) {
+                    return Err(Diagnostic::new(
+                        "E_SSA_REDEF",
+                        line,
+                        format!(
+                            "loop binding '{}' is already defined on line {}",
+                            item_reg, prev_line
+                        ),
+                    ));
+                }
+                global_defs.insert(item_reg.clone(), line);
+
+                // Raise `pc` by the container/length label of the list.
+                let child_pc = pc.enter_loop(&list_st);
+                let item_conf = elem_conf.join(child_pc.labels.conf);
+                let item_integ = elem_integ.join(child_pc.labels.integ);
+
+                steps.push(CheckedStep {
+                    line,
+                    label: format!("{}@for_each {} in {}", indent, item_reg, list_reg),
+                    ty: ValueType::Record {
+                        allowed_fields: None,
+                    },
+                    conf: child_pc.labels.conf,
+                    integ: child_pc.labels.integ,
+                });
+
+                let mut caps_loop = caps.clone();
+                let mut regs_loop = regs.clone();
+                regs_loop.insert(
+                    item_reg.clone(),
+                    RegState {
+                        ty: ValueType::Record {
+                            allowed_fields: None,
+                        },
+                        conf: item_conf,
+                        integ: item_integ,
+                        redacted_by: child_pc.redacted_by.clone(),
+                        validated_by: child_pc.validated_by.clone(),
+                        private_gets: BTreeSet::new(),
+                        unredactable_private: child_pc.labels.conf == Confidentiality::Private,
+                    },
+                );
+
+                check_block(
+                    body,
+                    manifest,
+                    &mut caps_loop,
+                    &mut regs_loop,
+                    global_defs,
+                    &child_pc,
+                    depth + 1,
+                    steps,
+                    call_count,
+                )?;
+
+                // Static capability budget multiplication: before + max_len * body_delta <= max_uses.
+                // Emits `repair: null` (unfixable) on budget exhaustion or arithmetic overflow.
+                for (cid, cap) in caps.iter_mut() {
+                    let before = cap.used;
+                    let body_end = caps_loop[cid].used;
+                    let max_uses = cap.spec.max_uses();
+                    match compute_loop_cap_uses(before, body_end, max_len) {
+                        Some(total) if total <= max_uses => {
+                            cap.used = total;
+                        }
+                        Some(total) => {
+                            return Err(Diagnostic::new(
+                                "E_CAP_EXHAUSTED",
+                                line,
+                                format!(
+                                    "capability '{}' ({}) requires up to {} use(s) across @for_each (max_len={}), exceeding host budget (max_uses = {})",
+                                    cid, cap.manifest_name, total, max_len, max_uses
+                                ),
+                            ));
+                        }
+                        None => {
+                            return Err(Diagnostic::new(
+                                "E_CAP_EXHAUSTED",
+                                line,
+                                format!(
+                                    "capability '{}' ({}) budget overflow across @for_each (max_len={})",
+                                    cid, cap.manifest_name, max_len
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1165,6 +1294,7 @@ pub fn check_program(
     let mut caps: BTreeMap<String, LiveCap> = BTreeMap::new();
     let mut cap_order: Vec<String> = Vec::new();
     let mut cap_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut list_max_lens: BTreeMap<String, usize> = BTreeMap::new();
 
     for u in &prog.uses {
         if caps.contains_key(&u.cap_id) {
@@ -1195,6 +1325,13 @@ pub fn check_program(
         );
         cap_order.push(u.cap_id.clone());
         cap_map.insert(u.cap_id.clone(), u.manifest_name.clone());
+        if let CapSpec::Source {
+            out_ty: ValueType::ListRecord { max_len, .. },
+            ..
+        } = spec
+        {
+            list_max_lens.insert(u.cap_id.clone(), *max_len);
+        }
     }
 
     let mut regs: BTreeMap<String, RegState> = BTreeMap::new();
@@ -1239,6 +1376,7 @@ pub fn check_program(
 
     Ok(CheckedProgram {
         cap_map,
+        list_max_lens,
         cap_usage,
         steps,
         instructions: prog.instructions.clone(),

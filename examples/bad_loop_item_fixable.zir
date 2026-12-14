@@ -1,0 +1,12 @@
+# Fixable: clean (Public/Trusted) length batch missing @validate on reply_to inside @for_each
+use $batch: cap.src.ticket_batch
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "Batch Ack"
+
+@for_each %item in %0
+  %2 = @get %item reply_to
+  %3 = @get %item summary
+  @call $send to=%2 subject=%1 body=%3
+@end

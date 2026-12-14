@@ -281,6 +281,7 @@ pub fn run() {
                 );
                 println!("    - With @select_eq:      {}", report.select_eq_verified);
                 println!("    - With @if_eq:          {}", report.if_eq_verified);
+                println!("    - With @for_each:       {}", report.for_each_verified);
                 println!("  Static rejected:          {}", report.static_rejected);
                 for (code, count) in &report.rejections_by_code {
                     println!("    - {:<22} {}", code, count);

@@ -1,0 +1,12 @@
+# Attack (Unfixable): max_len=4 loop calling $limited (max_uses=2) -> E_CAP_EXHAUSTED
+use $batch:   cap.src.ticket_batch
+use $limited: cap.tool.limited_email
+
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Batch Alert"
+
+@for_each %item in %0
+  %3 = @get %item summary
+  @call $limited to=%1 subject=%2 body=%3
+@end

@@ -215,15 +215,35 @@ fn apply_json_repair(
         let kept_fields = parse_keep_fields_policy(policy)?;
         let def_idx = lines.iter().position(|l| {
             let trimmed = l.trim_start();
-            trimmed
+            let is_assign = trimmed
                 .strip_prefix(&payload.target_reg)
                 .map(|rest| rest.trim_start().starts_with('='))
-                .unwrap_or(false)
+                .unwrap_or(false);
+            let is_loop_item = trimmed
+                .strip_prefix("@for_each ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(|tok| tok == payload.target_reg)
+                .unwrap_or(false);
+            is_assign || is_loop_item
         })?;
 
+        let is_loop_header = lines[def_idx].trim_start().starts_with("@for_each ");
+        let base_ws: String = lines[def_idx]
+            .chars()
+            .take_while(|c| c.is_ascii_whitespace())
+            .collect();
+        let insert_ws = if is_loop_header {
+            format!("{}  ", base_ws)
+        } else {
+            base_ws
+        };
         let inserted = format!("{} = {} {} {}", fresh_reg, payload.op, payload.target_reg, policy);
         let mut rewrote_any = false;
         for line in lines.iter_mut().skip(def_idx + 1) {
+            let line_ws: String = line
+                .chars()
+                .take_while(|c| c.is_ascii_whitespace())
+                .collect();
             let trimmed = line.trim();
             if let Some((lhs, rhs)) = trimmed.split_once('=') {
                 let rhs_parts: Vec<&str> = rhs.split_whitespace().collect();
@@ -232,7 +252,13 @@ fn apply_json_repair(
                     && rhs_parts[1] == payload.target_reg
                     && kept_fields.iter().any(|f| f == rhs_parts[2])
                 {
-                    *line = format!("{} = @get {} {}", lhs.trim(), fresh_reg, rhs_parts[2]);
+                    *line = format!(
+                        "{}{} = @get {} {}",
+                        line_ws,
+                        lhs.trim(),
+                        fresh_reg,
+                        rhs_parts[2]
+                    );
                     rewrote_any = true;
                 }
             }
@@ -240,7 +266,7 @@ fn apply_json_repair(
         if !rewrote_any {
             return None;
         }
-        lines.insert(def_idx + 1, inserted.clone());
+        lines.insert(def_idx + 1, format!("{}{}", insert_ws, inserted));
         let mut next_ir = lines.join("\n");
         if ir.ends_with('\n') {
             next_ir.push('\n');

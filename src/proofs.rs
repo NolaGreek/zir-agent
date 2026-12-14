@@ -3,7 +3,7 @@ use crate::exec::{
     parse_placeholder_index, validate_domain_allowlist_bytes,
 };
 use crate::json::{validate_json_syntax_bytes, JsonErrorKind, MAX_JSON_DEPTH};
-use crate::types::{merge_branch_cap_uses, Confidentiality, Integrity, PcLabels, RedactorKind};
+use crate::types::{compute_loop_cap_uses, merge_branch_cap_uses, Confidentiality, Integrity, PcLabels, RedactorKind, MAX_LIST_LEN};
 
 fn any_conf() -> Confidentiality {
     if kani::any() {
@@ -411,4 +411,80 @@ fn proof_json_depth_cap_enforced() {
         validate_json_syntax_bytes(&over_buf),
         Err(JsonErrorKind::DepthExceeded)
     );
+}
+
+/// EXHAUSTIVE PROOF 15 (over bounded integer domain): proves `compute_loop_cap_uses`
+/// guarantees every runtime iteration count `actual_len in 0..=max_len` (including empty lists)
+/// stays within `max_uses`, is exact for the worst-case path (`actual_len == max_len`),
+/// and fails closed (`None`) on arithmetic overflow.
+#[kani::proof]
+fn proof_loop_capability_budget_soundness() {
+    let before: usize = kani::any();
+    let body_delta: usize = kani::any();
+    let max_len: usize = kani::any();
+    let actual_len: usize = kani::any();
+    let after_delta: usize = kani::any();
+    let max_uses: usize = kani::any();
+
+    kani::assume(before <= 50);
+    kani::assume(body_delta <= 10);
+    kani::assume(max_len >= 1 && max_len <= MAX_LIST_LEN);
+    kani::assume(actual_len <= max_len);
+    kani::assume(after_delta <= 50);
+    kani::assume(max_uses <= 300);
+
+    let body_end = before + body_delta;
+    let loop_end = compute_loop_cap_uses(before, body_end, max_len)
+        .expect("bounded domain must not overflow");
+    let static_total = loop_end + after_delta;
+
+    let runtime_actual = before + actual_len * body_delta + after_delta;
+    let runtime_worst = before + max_len * body_delta + after_delta;
+
+    assert_eq!(static_total <= max_uses, runtime_worst <= max_uses);
+    if static_total <= max_uses {
+        assert!(runtime_actual <= max_uses);
+    }
+
+    // Overflow and underflow fail closed (return None).
+    assert_eq!(compute_loop_cap_uses(0, usize::MAX, 2), None);
+    assert_eq!(compute_loop_cap_uses(5, 4, 2), None);
+}
+
+/// EXHAUSTIVE PROOF 16: proves `List<Record>` container length labels join monotonically
+/// into `pc`, block public/trusted sinks whenever length is tainted, and keep bound loop
+/// elements `%item` at least as restrictive as `pc` even after structural `keep_fields` redaction.
+#[kani::proof]
+fn proof_list_len_and_elem_pc_soundness() {
+    let parent = any_pc();
+    let len_c = any_conf();
+    let len_i = any_integ();
+    let elem_c = any_conf();
+    let elem_i = any_integ();
+    let eff_c = any_conf();
+    let eff_i = any_integ();
+
+    let child_pc = parent.enter_loop(len_c, len_i);
+
+    assert!(child_pc.conf >= parent.conf && child_pc.conf >= len_c);
+    assert!(child_pc.integ >= parent.integ && child_pc.integ >= len_i);
+
+    let conf_blocked = parent.conf.exceeds(eff_c) || len_c.exceeds(eff_c);
+    let integ_blocked = parent.integ.exceeds(eff_i) || len_i.exceeds(eff_i);
+    assert_eq!(
+        child_pc.allows_effect(eff_c, eff_i),
+        !conf_blocked && !integ_blocked
+    );
+
+    let item_c = elem_c.join(child_pc.conf);
+    let item_i = elem_i.join(child_pc.integ);
+    assert!(item_c >= elem_c && item_c >= child_pc.conf);
+    assert!(item_i >= elem_i && item_i >= child_pc.integ);
+
+    // Structural redaction of `%item` inside a Private-length loop never lowers below `child_pc.conf`.
+    let kind = any_redactor_kind();
+    if let Ok(base_c) = item_c.apply_redactor(kind) {
+        let final_c = base_c.join(child_pc.conf);
+        assert!(final_c >= child_pc.conf);
+    }
 }

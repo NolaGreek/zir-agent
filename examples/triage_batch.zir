@@ -1,0 +1,24 @@
+# Valid bounded batch workflow: Public/Trusted length (max_len=4), Public/Untrusted elements,
+# nested @if_eq inside @for_each, and max(then=1, else=1) * 4 = 4 uses of $send (max_uses=4).
+use $batch: cap.src.ticket_batch
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "billing"
+
+@for_each %item in %0
+  %2 = @get      %item reply_to
+  %3 = @validate %2 domain_allowlist(support.example.com)
+  %4 = @get      %item category
+  %5 = @validate %4 enum(billing,tech,general)
+  %6 = @get      %item summary
+  @if_eq %5 %1
+    %7 = @const "Billing Queue"
+    %8 = @fmt   "Queue=Billing | Summary={0}" %6
+    @call $send to=%3 subject=%7 body=%8
+  @else
+    %9  = @const "General Queue"
+    %10 = @fmt   "Queue=General | Summary={0}" %6
+    @call $send to=%3 subject=%9 body=%10
+  @end
+@end

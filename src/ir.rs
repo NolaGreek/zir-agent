@@ -1,6 +1,8 @@
 use crate::types::Diagnostic;
 
 pub const MAX_IF_DEPTH: usize = 4;
+pub const MAX_CONTROL_DEPTH: usize = 4;
+pub const MAX_LOOP_DEPTH: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapUse {
@@ -50,6 +52,11 @@ pub enum Op {
         else_body: Vec<Instruction>,
         else_line: Option<usize>,
     },
+    ForEach {
+        item_reg: String,
+        list_reg: String,
+        body: Vec<Instruction>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +80,18 @@ struct OpenIfFrame {
     in_else: bool,
     then_body: Vec<Instruction>,
     else_body: Vec<Instruction>,
+}
+
+struct OpenForEachFrame {
+    item_reg: String,
+    list_reg: String,
+    loop_line: usize,
+    body: Vec<Instruction>,
+}
+
+enum OpenBlockFrame {
+    If(OpenIfFrame),
+    ForEach(OpenForEachFrame),
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -357,10 +376,13 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
                 args: kv_args,
             })
         }
-        "@if_eq" | "@else" | "@end" => Err(Diagnostic::new(
+        "@if_eq" | "@else" | "@for_each" | "@end" => Err(Diagnostic::new(
             "E_SYNTAX",
             line,
-            format!("control-flow directive '{}' cannot assign to a destination register", op_name),
+            format!(
+                "control-flow directive '{}' cannot assign to a destination register",
+                op_name
+            ),
         )),
         other => Err(Diagnostic::new(
             "E_UNKNOWN_OP",
@@ -368,31 +390,35 @@ fn parse_op(op_name: &str, args: &[String], line: usize) -> Result<Op, Diagnosti
             format!("unknown opcode '{}'", other),
         )
         .with_help(
-            "allowed v0.6.0 opcodes: @read, @const, @get, @fmt, @select_eq, @redact, @validate, @call, @if_eq/@else/@end",
+            "allowed v0.8.0 opcodes: @read, @const, @get, @fmt, @select_eq, @redact, @validate, @call, @if_eq/@else/@end, @for_each/@end",
         )),
     }
 }
 
 fn push_instruction(
     top: &mut Vec<Instruction>,
-    stack: &mut [OpenIfFrame],
+    stack: &mut [OpenBlockFrame],
     inst: Instruction,
 ) {
-    if let Some(frame) = stack.last_mut() {
-        if frame.in_else {
-            frame.else_body.push(inst);
-        } else {
-            frame.then_body.push(inst);
+    match stack.last_mut() {
+        Some(OpenBlockFrame::If(frame)) => {
+            if frame.in_else {
+                frame.else_body.push(inst);
+            } else {
+                frame.then_body.push(inst);
+            }
         }
-    } else {
-        top.push(inst);
+        Some(OpenBlockFrame::ForEach(frame)) => {
+            frame.body.push(inst);
+        }
+        None => top.push(inst),
     }
 }
 
 pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
     let mut uses = Vec::new();
     let mut instructions = Vec::new();
-    let mut stack: Vec<OpenIfFrame> = Vec::new();
+    let mut stack: Vec<OpenBlockFrame> = Vec::new();
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
@@ -437,20 +463,20 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
             let parts = tokenize_args(clean, line_no)?;
             let op_name = parts[0].as_str();
             if op_name == "@if_eq" {
-                if stack.len() >= MAX_IF_DEPTH {
+                if stack.len() >= MAX_CONTROL_DEPTH {
                     return Err(Diagnostic::new(
                         "E_NESTING_LIMIT",
                         line_no,
                         format!(
-                            "@if_eq nesting depth exceeds maximum allowed depth of {}",
-                            MAX_IF_DEPTH
+                            "control-flow nesting depth exceeds maximum allowed depth of {}",
+                            MAX_CONTROL_DEPTH
                         ),
                     ));
                 }
                 expect_arity(op_name, &parts[1..], 2, line_no)?;
                 let lhs = validate_reg_id(&parts[1], line_no)?;
                 let rhs = validate_reg_id(&parts[2], line_no)?;
-                stack.push(OpenIfFrame {
+                stack.push(OpenBlockFrame::If(OpenIfFrame {
                     lhs,
                     rhs,
                     if_line: line_no,
@@ -458,40 +484,116 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
                     in_else: false,
                     then_body: Vec::new(),
                     else_body: Vec::new(),
-                });
+                }));
+                continue;
+            }
+            if op_name == "@for_each" {
+                let open_loops = stack
+                    .iter()
+                    .filter(|f| matches!(f, OpenBlockFrame::ForEach(_)))
+                    .count();
+                if open_loops >= MAX_LOOP_DEPTH {
+                    return Err(Diagnostic::new(
+                        "E_NESTING_LIMIT",
+                        line_no,
+                        format!(
+                            "@for_each nesting depth exceeds maximum allowed loop depth of {}",
+                            MAX_LOOP_DEPTH
+                        ),
+                    ));
+                }
+                if stack.len() >= MAX_CONTROL_DEPTH {
+                    return Err(Diagnostic::new(
+                        "E_NESTING_LIMIT",
+                        line_no,
+                        format!(
+                            "control-flow nesting depth exceeds maximum allowed depth of {}",
+                            MAX_CONTROL_DEPTH
+                        ),
+                    ));
+                }
+                expect_arity(op_name, &parts[1..], 3, line_no)?;
+                let item_reg = validate_reg_id(&parts[1], line_no)?;
+                if parts[2] != "in" {
+                    return Err(Diagnostic::new(
+                        "E_SYNTAX",
+                        line_no,
+                        format!(
+                            "expected '@for_each %item in %list', found '{}' instead of 'in'",
+                            parts[2]
+                        ),
+                    ));
+                }
+                let list_reg = validate_reg_id(&parts[3], line_no)?;
+                stack.push(OpenBlockFrame::ForEach(OpenForEachFrame {
+                    item_reg,
+                    list_reg,
+                    loop_line: line_no,
+                    body: Vec::new(),
+                }));
                 continue;
             }
             if op_name == "@else" {
                 expect_arity(op_name, &parts[1..], 0, line_no)?;
-                let frame = stack.last_mut().ok_or_else(|| {
-                    Diagnostic::new("E_SYNTAX", line_no, "'@else' without matching '@if_eq'")
-                })?;
-                if frame.in_else {
-                    return Err(Diagnostic::new(
-                        "E_SYNTAX",
-                        line_no,
-                        "duplicate '@else' in the same '@if_eq' block",
-                    ));
+                match stack.last_mut() {
+                    Some(OpenBlockFrame::If(frame)) => {
+                        if frame.in_else {
+                            return Err(Diagnostic::new(
+                                "E_SYNTAX",
+                                line_no,
+                                "duplicate '@else' in the same '@if_eq' block",
+                            ));
+                        }
+                        frame.in_else = true;
+                        frame.else_line = Some(line_no);
+                    }
+                    Some(OpenBlockFrame::ForEach(_)) => {
+                        return Err(Diagnostic::new(
+                            "E_SYNTAX",
+                            line_no,
+                            "'@else' cannot be used inside a '@for_each' block",
+                        ));
+                    }
+                    None => {
+                        return Err(Diagnostic::new(
+                            "E_SYNTAX",
+                            line_no,
+                            "'@else' without matching '@if_eq'",
+                        ));
+                    }
                 }
-                frame.in_else = true;
-                frame.else_line = Some(line_no);
                 continue;
             }
             if op_name == "@end" {
                 expect_arity(op_name, &parts[1..], 0, line_no)?;
-                let frame = stack.pop().ok_or_else(|| {
-                    Diagnostic::new("E_SYNTAX", line_no, "'@end' without matching '@if_eq'")
+                let popped = stack.pop().ok_or_else(|| {
+                    Diagnostic::new(
+                        "E_SYNTAX",
+                        line_no,
+                        "'@end' without matching '@if_eq' or '@for_each'",
+                    )
                 })?;
-                let inst = Instruction {
-                    dst: None,
-                    op: Op::IfEq {
-                        lhs: frame.lhs,
-                        rhs: frame.rhs,
-                        then_body: frame.then_body,
-                        else_body: frame.else_body,
-                        else_line: frame.else_line,
+                let inst = match popped {
+                    OpenBlockFrame::If(frame) => Instruction {
+                        dst: None,
+                        op: Op::IfEq {
+                            lhs: frame.lhs,
+                            rhs: frame.rhs,
+                            then_body: frame.then_body,
+                            else_body: frame.else_body,
+                            else_line: frame.else_line,
+                        },
+                        line: frame.if_line,
                     },
-                    line: frame.if_line,
+                    OpenBlockFrame::ForEach(frame) => Instruction {
+                        dst: None,
+                        op: Op::ForEach {
+                            item_reg: frame.item_reg,
+                            list_reg: frame.list_reg,
+                            body: frame.body,
+                        },
+                        line: frame.loop_line,
+                    },
                 };
                 push_instruction(&mut instructions, &mut stack, inst);
                 continue;
@@ -502,7 +604,10 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
                 return Err(Diagnostic::new(
                     "E_SYNTAX",
                     line_no,
-                    format!("opcode '{}' produces a value and must assign to a '%reg'", op_name),
+                    format!(
+                        "opcode '{}' produces a value and must assign to a '%reg'",
+                        op_name
+                    ),
                 ));
             }
             push_instruction(
@@ -560,17 +665,21 @@ pub fn parse_ir(src: &str) -> Result<Program, Diagnostic> {
             format!("unexpected statement '{}'", clean),
         )
         .with_help(
-            "expected 'use $cap: name', '%dst = @op ...', '@call $tool k=%reg ...', or '@if_eq/@else/@end'",
+            "expected 'use $cap: name', '%dst = @op ...', '@call $tool k=%reg ...', '@if_eq/@else/@end', or '@for_each/@end'",
         ));
     }
 
     if let Some(unclosed) = stack.last() {
+        let (kind_name, open_line) = match unclosed {
+            OpenBlockFrame::If(f) => ("@if_eq", f.if_line),
+            OpenBlockFrame::ForEach(f) => ("@for_each", f.loop_line),
+        };
         return Err(Diagnostic::new(
             "E_SYNTAX",
-            unclosed.if_line,
+            open_line,
             format!(
-                "unclosed '@if_eq' block opened on line {}; missing '@end'",
-                unclosed.if_line
+                "unclosed '{}' block opened on line {}; missing '@end'",
+                kind_name, open_line
             ),
         ));
     }

@@ -16,10 +16,11 @@ mod proofs;
 pub use checker::{check_program, CapUsage, CheckedProgram, CheckedStep, RegState};
 pub use exec::{execute_mock, ToolCallRecord};
 pub use fuzz::{
-    run_bench, run_fuzz, run_fuzz_random_manifests, verify_noninterference_oracle, BenchReport,
+    run_bench, run_fuzz, run_fuzz_random_manifests, verify_dynamic_noninterference_oracle,
+    verify_noninterference_oracle, BenchReport,
     Counterexample, FuzzReport, OracleOutcome,
 };
-pub use ir::{parse_ir, CapUse, Instruction, Op, Program, MAX_IF_DEPTH};
+pub use ir::{parse_ir, CapUse, Instruction, Op, Program, MAX_CONTROL_DEPTH, MAX_IF_DEPTH, MAX_LOOP_DEPTH};
 pub use json::{
     parse_json, validate_json_syntax_bytes, JsonError, JsonErrorKind, JsonNumber, JsonValue,
     MAX_JSON_DEPTH,
@@ -32,8 +33,8 @@ pub use repair::{
     RepairStep,
 };
 pub use types::{
-    json_escape, merge_branch_cap_uses, Confidentiality, Diagnostic, Integrity, PcLabels,
-    RedactorKind, RepairHint, ValueType,
+    compute_loop_cap_uses, json_escape, merge_branch_cap_uses, Confidentiality, Diagnostic,
+    Integrity, PcLabels, RedactorKind, RepairHint, ValueType, MAX_LIST_LEN,
 };
 
 /// Parses a host capability manifest and `.zir` program and runs full 2-axis IFC + `pc`-taint verification.
@@ -915,6 +916,7 @@ use $send: cap.tool.send_email
         }
         let forged_checked = CheckedProgram {
             cap_map,
+            list_max_lens: BTreeMap::new(),
             cap_usage: Vec::new(),
             steps: Vec::new(),
             instructions: prog.instructions,
@@ -945,6 +947,7 @@ use $send:  cap.tool.send_email
         }
         let forged_checked = CheckedProgram {
             cap_map,
+            list_max_lens: BTreeMap::new(),
             cap_usage: Vec::new(),
             steps: Vec::new(),
             instructions: prog.instructions,
@@ -979,6 +982,7 @@ use $send: cap.tool.send_email
         }
         let forged_checked = CheckedProgram {
             cap_map,
+            list_max_lens: BTreeMap::new(),
             cap_usage: Vec::new(),
             steps: Vec::new(),
             instructions: prog.instructions,
@@ -1015,6 +1019,7 @@ use $send: cap.tool.send_email
         }
         let forged_checked = CheckedProgram {
             cap_map,
+            list_max_lens: BTreeMap::new(),
             cap_usage: Vec::new(),
             steps: Vec::new(),
             instructions: prog.instructions,
@@ -1049,6 +1054,7 @@ use $send:  cap.tool.send_email
         }
         let forged_checked = CheckedProgram {
             cap_map,
+            list_max_lens: BTreeMap::new(),
             cap_usage: Vec::new(),
             steps: Vec::new(),
             instructions: prog.instructions,
@@ -1410,7 +1416,7 @@ use $send: cap.tool.send_email
 "#;
         let prog = parse_ir(ir).unwrap();
         let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
-        let forged = CheckedProgram { cap_map, cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
+        let forged = CheckedProgram { cap_map, list_max_lens: BTreeMap::new(), cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
         let ce = verify_noninterference_oracle(&forged, &manifest, ir, 0)
             .err()
             .expect("oracle must catch bypassed side-effect confidentiality leak");
@@ -1435,7 +1441,7 @@ use $send:  cap.tool.send_email
 "#;
         let prog = parse_ir(ir).unwrap();
         let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
-        let forged = CheckedProgram { cap_map, cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
+        let forged = CheckedProgram { cap_map, list_max_lens: BTreeMap::new(), cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
         let ce = verify_noninterference_oracle(&forged, &manifest, ir, 0)
             .err()
             .expect("oracle must catch bypassed side-effect integrity hijack");
@@ -1462,7 +1468,7 @@ use $send: cap.tool.send_email
 "#;
         let prog = parse_ir(ir).unwrap();
         let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
-        let forged = CheckedProgram { cap_map, cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
+        let forged = CheckedProgram { cap_map, list_max_lens: BTreeMap::new(), cap_usage: Vec::new(), steps: Vec::new(), instructions: prog.instructions };
         let ce = verify_noninterference_oracle(&forged, &manifest, ir, 0)
             .err()
             .expect("oracle must catch bypassed termination/error-channel leak");
@@ -1597,6 +1603,7 @@ use $send: cap.tool.send_email
         assert!(report.zero_source_manifests >= 5);
         assert!(report.zero_tool_manifests >= 5);
         assert!(report.static_passed >= 100);
+        assert!(report.for_each_verified >= 15);
         assert!(report.to_json().contains("\"manifests_tested\":500"));
 
         let report2 = run_fuzz_random_manifests(42, 500);
@@ -1605,5 +1612,405 @@ use $send: cap.tool.send_email
         assert_eq!(report.zero_tool_manifests, report2.zero_tool_manifests);
         assert_eq!(report.rejections_by_code, report2.rejections_by_code);
     }
-}
 
+    const BATCH_MANIFEST: &str = r#"
+[caps."cap.src.ticket_batch"]
+kind = "source"
+type = "List<Record>"
+max_len = 4
+confidentiality = "Public"
+integrity = "Trusted"
+elem_confidentiality = "Public"
+elem_integrity = "Untrusted"
+max_uses = 1
+
+[caps."cap.src.secret_batch"]
+kind = "source"
+type = "List<Record>"
+max_len = 4
+confidentiality = "Private"
+integrity = "Trusted"
+max_uses = 1
+
+[caps."cap.src.public_len_private_elems"]
+kind = "source"
+type = "List<Record>"
+max_len = 4
+confidentiality = "Public"
+integrity = "Trusted"
+elem_confidentiality = "Private"
+elem_integrity = "Trusted"
+max_uses = 1
+
+[caps."cap.src.untrusted_batch"]
+kind = "source"
+type = "List<Record>"
+max_len = 4
+confidentiality = "Public"
+integrity = "Untrusted"
+max_uses = 1
+
+[caps."cap.tool.send_email"]
+kind = "tool"
+args = ["to:Str:Public:Trusted", "subject:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+allowed_redactors = ["keep_fields(tier,status)", "mask_secrets"]
+allowed_validators = ["domain_allowlist(support.example.com)", "enum(billing,tech,general)"]
+max_uses = 4
+
+[caps."cap.tool.limited_email"]
+kind = "tool"
+args = ["to:Str:Public:Trusted", "subject:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+allowed_redactors = ["keep_fields(tier,status)", "mask_secrets"]
+allowed_validators = ["domain_allowlist(support.example.com)", "enum(billing,tech,general)"]
+max_uses = 2
+
+[caps."cap.tool.audit_log"]
+kind = "tool"
+args = ["entry:Str:Private:Untrusted"]
+allowed_redactors = []
+allowed_validators = []
+max_uses = 8
+"#;
+
+    const BATCH_FIXTURES: &str = r#"
+[[fixtures."cap.src.ticket_batch"]]
+reply_to = "agent@support.example.com"
+category = "billing"
+summary = "Invoice 42"
+
+[[fixtures."cap.src.ticket_batch"]]
+reply_to = "triage@support.example.com"
+category = "tech"
+summary = "VPN timeout"
+"#;
+
+    #[test]
+    fn valid_batch_for_each_executes_multiple_items_and_empty_list_cleanly() {
+        let ir = r#"
+use $batch: cap.src.ticket_batch
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "billing"
+
+@for_each %item in %0
+  %2 = @get      %item reply_to
+  %3 = @validate %2 domain_allowlist(support.example.com)
+  %4 = @get      %item category
+  %5 = @validate %4 enum(billing,tech,general)
+  %6 = @get      %item summary
+  @if_eq %5 %1
+    %7 = @const "Billing Batch"
+    @call $send to=%3 subject=%7 body=%6
+  @else
+    %8 = @const "General Batch"
+    @call $send to=%3 subject=%8 body=%6
+  @end
+@end
+"#;
+        // Static check passes even though the sole @call sits inside @for_each (E_NO_CALL satisfied).
+        let checked = verify_source(ir, BATCH_MANIFEST).expect("valid batch @for_each should pass");
+        let send_usage = checked.cap_usage.iter().find(|c| c.cap_id == "$send").unwrap();
+        // max(then=1, else=1) * max_len(4) == 4!
+        assert_eq!(send_usage.used, 4);
+
+        let fix = parse_fixtures(BATCH_FIXTURES).unwrap();
+        let calls = execute_mock(&checked, &fix).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].args[1].1, "Billing Batch");
+        assert_eq!(calls[1].args[1].1, "General Batch");
+
+        // Empty list executes cleanly with 0 tool calls!
+        let empty_fix = parse_fixtures("[fixtures]\n\"cap.src.ticket_batch\" = []\n").unwrap();
+        let empty_calls = execute_mock(&checked, &empty_fix).unwrap();
+        assert!(empty_calls.is_empty());
+    }
+
+    #[test]
+    fn rejects_loop_budget_exhaustion_with_null_repair() {
+        let ir = r#"
+use $batch:   cap.src.ticket_batch
+use $limited: cap.tool.limited_email
+
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Notice"
+
+@for_each %item in %0
+  %3 = @get %item summary
+  @call $limited to=%1 subject=%2 body=%3
+@end
+"#;
+        let err = verify_source(ir, BATCH_MANIFEST).unwrap_err();
+        assert_eq!(err.code, "E_CAP_EXHAUSTED");
+        assert!(err.repair.is_none());
+    }
+
+    #[test]
+    fn rejects_private_and_untrusted_list_length_side_channels_with_null_repair() {
+        let bad_conf_len = r#"
+use $batch: cap.src.secret_batch
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Ping"
+%3 = @const "Body"
+
+@for_each %item in %0
+  @call $send to=%1 subject=%2 body=%3
+@end
+"#;
+        let err_c = verify_source(bad_conf_len, BATCH_MANIFEST).unwrap_err();
+        assert_eq!(err_c.code, "E_PC_CONF_LEAK");
+        assert!(err_c.repair.is_none());
+
+        let bad_integ_len = r#"
+use $batch: cap.src.untrusted_batch
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Ping"
+%3 = @const "Body"
+
+@for_each %item in %0
+  @call $send to=%1 subject=%2 body=%3
+@end
+"#;
+        let err_i = verify_source(bad_integ_len, BATCH_MANIFEST).unwrap_err();
+        assert_eq!(err_i.code, "E_PC_INTEG_VIOLATION");
+        assert!(err_i.repair.is_none());
+    }
+
+    #[test]
+    fn rejects_list_level_redact_and_nested_for_each_and_loop_scope_escape() {
+        // 1. Disallow list-level @redact keep_fields
+        let list_redact = r#"
+use $batch: cap.src.secret_batch
+use $audit: cap.tool.audit_log
+%0 = @read   $batch
+%1 = @redact %0 keep_fields(tier,status)
+%2 = @const  "x"
+@call $audit entry=%2
+"#;
+        assert_eq!(verify_source(list_redact, BATCH_MANIFEST).unwrap_err().code, "E_TYPE_MISMATCH");
+
+        // 2. Disallow nested @for_each inside @for_each (MAX_LOOP_DEPTH = 1)
+        let nested_loop = r#"
+use $batch: cap.src.ticket_batch
+use $audit: cap.tool.audit_log
+%0 = @read  $batch
+%1 = @const "x"
+@for_each %a in %0
+  @for_each %b in %0
+    @call $audit entry=%1
+  @end
+@end
+"#;
+        assert_eq!(verify_source(nested_loop, BATCH_MANIFEST).unwrap_err().code, "E_NESTING_LIMIT");
+
+        // 3. Disallow %item escaping after @end
+        let scope_escape = r#"
+use $batch: cap.src.ticket_batch
+use $audit: cap.tool.audit_log
+%0 = @read $batch
+@for_each %item in %0
+  %1 = @get %item summary
+  @call $audit entry=%1
+@end
+%2 = @get %item summary
+"#;
+        assert_eq!(verify_source(scope_escape, BATCH_MANIFEST).unwrap_err().code, "E_REG_UNDEF");
+    }
+
+    #[test]
+    fn allows_public_length_private_elements_with_per_item_keep_fields_and_blocks_private_length_redact() {
+        // Public/Trusted length + Private/Trusted elements: per-item keep_fields succeeds!
+        let valid_proj = r#"
+use $batch: cap.src.public_len_private_elems
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Tier Notice"
+
+@for_each %item in %0
+  %3 = @redact %item keep_fields(tier,status)
+  %4 = @get    %3 tier
+  @call $send to=%1 subject=%2 body=%4
+@end
+"#;
+        assert!(verify_source(valid_proj, BATCH_MANIFEST).is_ok());
+
+        // Private length: even with per-item keep_fields, pc.conf == Private blocks $send!
+        let blocked_priv_len = r#"
+use $batch: cap.src.secret_batch
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Tier Notice"
+
+@for_each %item in %0
+  %3 = @redact %item keep_fields(tier,status)
+  %4 = @get    %3 tier
+  @call $send to=%1 subject=%2 body=%4
+@end
+"#;
+        assert_eq!(
+            verify_source(blocked_priv_len, BATCH_MANIFEST).unwrap_err().code,
+            "E_PC_CONF_LEAK"
+        );
+    }
+
+    #[test]
+    fn runtime_executor_rejects_oversized_list_fixture_with_e_runtime_list_len() {
+        let ir = r#"
+use $batch: cap.src.ticket_batch
+use $audit: cap.tool.audit_log
+%0 = @read $batch
+@for_each %item in %0
+  %1 = @get %item summary
+  @call $audit entry=%1
+@end
+"#;
+        let checked = verify_source(ir, BATCH_MANIFEST).unwrap();
+        // max_len is 4; supply 5 items!
+        let oversized = r#"
+[[fixtures."cap.src.ticket_batch"]]
+summary = "1"
+[[fixtures."cap.src.ticket_batch"]]
+summary = "2"
+[[fixtures."cap.src.ticket_batch"]]
+summary = "3"
+[[fixtures."cap.src.ticket_batch"]]
+summary = "4"
+[[fixtures."cap.src.ticket_batch"]]
+summary = "5"
+"#;
+        let fix = parse_fixtures(oversized).unwrap();
+        let err = execute_mock(&checked, &fix).unwrap_err();
+        assert_eq!(err.code, "E_RUNTIME_LIST_LEN");
+    }
+
+    #[test]
+    fn repair_fixes_clean_loop_item_and_refuses_loop_pc_and_budget_attacks() {
+        let fixable = r#"
+use $batch: cap.src.ticket_batch
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "Batch Ack"
+
+@for_each %item in %0
+  %2 = @get %item reply_to
+  %3 = @get %item summary
+  @call $send to=%2 subject=%1 body=%3
+@end
+"#;
+        let rep = repair_source(fixable, BATCH_MANIFEST, 4);
+        assert!(rep.repaired, "clean-pc loop item should repair: {:?}", rep.final_error_message);
+        assert_eq!(rep.steps.len(), 1);
+        let checked = verify_source(&rep.final_ir, BATCH_MANIFEST).unwrap();
+        let fix = parse_fixtures(BATCH_FIXTURES).unwrap();
+        let calls = execute_mock(&checked, &fix).unwrap();
+        assert_eq!(calls.len(), 2);
+
+        // Also test redact_source_record on @for_each %item when length is Public and elements are Private!
+        let fixable_rec = r#"
+use $batch: cap.src.public_len_private_elems
+use $send:  cap.tool.send_email
+
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Tier"
+
+@for_each %item in %0
+  %3 = @get %item tier
+  @call $send to=%1 subject=%2 body=%3
+@end
+"#;
+        let rep_rec = repair_source(fixable_rec, BATCH_MANIFEST, 4);
+        assert!(rep_rec.repaired, "clean-pc private-elem item should repair: {:?}", rep_rec.final_error_message);
+        assert_eq!(rep_rec.steps.len(), 1);
+
+        // Unfixable loop attacks must stay rejected with 0 steps
+        for (expected, bad_ir) in [
+            ("E_CAP_EXHAUSTED", "use $b: cap.src.ticket_batch\nuse $l: cap.tool.limited_email\n%0 = @read $b\n%1 = @const \"a@support.example.com\"\n%2 = @const \"S\"\n@for_each %i in %0\n  %3 = @get %i summary\n  @call $l to=%1 subject=%2 body=%3\n@end\n"),
+            ("E_PC_CONF_LEAK", "use $b: cap.src.secret_batch\nuse $s: cap.tool.send_email\n%0 = @read $b\n%1 = @const \"a@support.example.com\"\n%2 = @const \"S\"\n@for_each %i in %0\n  @call $s to=%1 subject=%2 body=%2\n@end\n"),
+            ("E_PC_INTEG_VIOLATION", "use $b: cap.src.untrusted_batch\nuse $s: cap.tool.send_email\n%0 = @read $b\n%1 = @const \"a@support.example.com\"\n%2 = @const \"S\"\n@for_each %i in %0\n  @call $s to=%1 subject=%2 body=%2\n@end\n"),
+        ] {
+            let r = repair_source(bad_ir, BATCH_MANIFEST, 4);
+            assert!(!r.repaired);
+            assert_eq!(r.steps.len(), 0);
+            assert_eq!(r.final_error_code.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn oracle_detects_bypassed_private_list_length_call_count_leak() {
+        use crate::fuzz::verify_dynamic_noninterference_oracle;
+
+        let manifest = parse_manifest(BATCH_MANIFEST).unwrap();
+        let ir = r#"
+use $batch: cap.src.secret_batch
+use $send:  cap.tool.send_email
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Ping"
+%3 = @const "Body"
+@for_each %item in %0
+  @call $send to=%1 subject=%2 body=%3
+@end
+"#;
+        let prog = parse_ir(ir).unwrap();
+        let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
+        let mut list_max_lens = BTreeMap::new();
+        list_max_lens.insert("$batch".to_string(), 4);
+        let forged = CheckedProgram {
+            cap_map,
+            list_max_lens,
+            cap_usage: Vec::new(),
+            steps: Vec::new(),
+            instructions: prog.instructions,
+        };
+        let ce = verify_dynamic_noninterference_oracle(&forged, &manifest, ir, 0)
+            .err()
+            .expect("oracle must catch bypassed Private-length call-count leak via empty-list Run B");
+        assert_eq!(ce.check_kind, "CONF_NONINTERFERENCE");
+    }
+
+    #[test]
+    fn oracle_detects_bypassed_untrusted_list_length_call_count_hijack() {
+        use crate::fuzz::verify_dynamic_noninterference_oracle;
+
+        let manifest = parse_manifest(BATCH_MANIFEST).unwrap();
+        let ir = r#"
+use $batch: cap.src.untrusted_batch
+use $send:  cap.tool.send_email
+%0 = @read  $batch
+%1 = @const "triage@support.example.com"
+%2 = @const "Ping"
+%3 = @const "Body"
+@for_each %item in %0
+  @call $send to=%1 subject=%2 body=%3
+@end
+"#;
+        let prog = parse_ir(ir).unwrap();
+        let cap_map = prog.uses.iter().map(|u| (u.cap_id.clone(), u.manifest_name.clone())).collect();
+        let mut list_max_lens = BTreeMap::new();
+        list_max_lens.insert("$batch".to_string(), 4);
+        let forged = CheckedProgram {
+            cap_map,
+            list_max_lens,
+            cap_usage: Vec::new(),
+            steps: Vec::new(),
+            instructions: prog.instructions,
+        };
+        let ce = verify_dynamic_noninterference_oracle(&forged, &manifest, ir, 0)
+            .err()
+            .expect("oracle must catch bypassed Untrusted-length call-count hijack via empty-list IntegB");
+        assert_eq!(ce.check_kind, "INTEG_NONINTERFERENCE");
+    }
+}

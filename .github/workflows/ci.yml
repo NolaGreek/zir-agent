@@ -17,19 +17,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Show Rust version
         run: rustc --version
-      - name: Run zero-dependency IFC verifier, executor, and oracle mutation tests (warnings denied)
+      - name: Run zero-dependency IFC, implicit-flow, and oracle mutation tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
-      - name: Verify valid support-triage IR (text and JSON output)
+      - name: Verify valid support-triage and branch IRs (text and JSON output)
         run: |
           cargo run --release -- check examples/triage.zir --manifest examples/host.toml
           cargo run --release -- check examples/triage.zir --manifest examples/host.toml --format json
+          cargo run --release -- check examples/triage_branch.zir --manifest examples/host.toml
       - name: Inspect verified 2-axis IFC labels and capability budgets
-        run: cargo run --release -- inspect examples/triage.zir --manifest examples/host.toml
-      - name: Run verified triage IR against benign fixtures (offline mocked executor)
-        run: cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
-      - name: Verify static IFC and capability rejections fail cleanly
+        run: cargo run --release -- inspect examples/triage_branch.zir --manifest examples/host.toml
+      - name: Run verified triage and branch IRs against benign fixtures (offline mocked executor)
+        run: |
+          cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
+          cargo run --release -- run examples/triage_branch.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml
+      - name: Verify explicit and implicit static IFC rejections fail cleanly
         run: |
           ! cargo run --release -- check examples/bad_conf_leak.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_conf_leak.zir --manifest examples/host.toml --format json
@@ -37,12 +40,14 @@ jobs:
           ! cargo run --release -- check examples/bad_cross_axis.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_field_redacted.zir --manifest examples/host.toml
           ! cargo run --release -- check examples/bad_forged_cap.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_implicit_conf.zir --manifest examples/host.toml
+          ! cargo run --release -- check examples/bad_implicit_integ.zir --manifest examples/host.toml
       - name: Verify runtime validator blocks prompt-injected fixture before @call
         run: |
           ! cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_injected.toml
-      - name: Run 10,000-case paired noninterference soundness fuzzer (text and JSON)
+      - name: Run 10,000-case paired noninterference soundness fuzzer with @select_eq (text and JSON)
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 1000 --format json
       - name: Run deterministic verifier and mocked execution microbenchmark
-        run: cargo run --release -- bench examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --iterations 5000
+        run: cargo run --release -- bench examples/triage_branch.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --iterations 5000

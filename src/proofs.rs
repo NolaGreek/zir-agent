@@ -1,4 +1,7 @@
-use crate::exec::{format_single_pass, mask_secrets_pure, validate_domain_allowlist_pure};
+use crate::exec::{
+    format_max_out_len, format_single_pass_into_slice, mask_max_out_len, mask_secrets_into_slice,
+    parse_placeholder_index, validate_domain_allowlist_bytes,
+};
 use crate::types::{Confidentiality, Integrity};
 
 fn any_conf() -> Confidentiality {
@@ -17,7 +20,7 @@ fn any_integ() -> Integrity {
     }
 }
 
-/// EXHAUSTIVE PROOF: Confidentiality join-semilattice axioms and policy soundness.
+/// EXHAUSTIVE PROOF 1: Confidentiality join-semilattice axioms and policy soundness.
 #[kani::proof]
 fn proof_confidentiality_lattice_axioms() {
     let a = any_conf();
@@ -38,7 +41,7 @@ fn proof_confidentiality_lattice_axioms() {
     );
 }
 
-/// EXHAUSTIVE PROOF: Integrity join-semilattice axioms and policy soundness.
+/// EXHAUSTIVE PROOF 2: Integrity join-semilattice axioms and policy soundness.
 #[kani::proof]
 fn proof_integrity_lattice_axioms() {
     let a = any_integ();
@@ -59,7 +62,7 @@ fn proof_integrity_lattice_axioms() {
     );
 }
 
-/// EXHAUSTIVE PROOF: 4-operand `@select_eq` implicit-flow taint propagation soundness.
+/// EXHAUSTIVE PROOF 3: 4-operand `@select_eq` implicit-flow taint propagation soundness.
 #[kani::proof]
 fn proof_select_eq_4way_taint_soundness() {
     let c_lhs = any_conf();
@@ -112,7 +115,7 @@ fn proof_select_eq_4way_taint_soundness() {
     }
 }
 
-/// EXHAUSTIVE PROOF: Strict 2-axis separation (`@redact` never endorses Integrity;
+/// EXHAUSTIVE PROOF 4: Strict 2-axis separation (`@redact` never endorses Integrity;
 /// `@validate` never declassifies Confidentiality).
 #[kani::proof]
 fn proof_axis_separation_soundness() {
@@ -133,30 +136,25 @@ fn proof_axis_separation_soundness() {
     assert_eq!(after_val_conf.exceeds(max_conf), conf.exceeds(max_conf));
 }
 
-/// BOUNDED PROOF (ASCII len <= 6): `validate_domain_allowlist_pure` never panics or overflows,
-/// and returning `true` guarantees no control/whitespace bytes, exact single '@', non-empty local part,
-/// and exact case-insensitive domain match against `"a.b"`.
+/// BOUNDED PROOF 5 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// `validate_domain_allowlist_bytes` never panics or overflows on ANY byte sequence
+/// (control chars, whitespace, multi-byte UTF-8, invalid bytes) and returning `true`
+/// mathematically guarantees printable ASCII, single '@', non-empty local part, and exact domain match.
 #[kani::proof]
 #[kani::unwind(8)]
-fn proof_validate_domain_allowlist_ascii_bounded() {
+fn proof_validate_domain_allowlist_bounded() {
     let buf: [u8; 6] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= 6);
-    for i in 0..6 {
-        if i < len {
-            kani::assume(buf[i] <= 0x7F);
-        }
-    }
-    let s = core::str::from_utf8(&buf[..len]).unwrap();
-    let allowed = "a.b";
-    let ok = validate_domain_allowlist_pure(s, allowed);
+    let input = &buf[..len];
+    let allowed = b"a.b";
+    let ok = validate_domain_allowlist_bytes(input, allowed);
     if ok {
-        let bytes = s.as_bytes();
         let mut at_count: usize = 0;
         let mut at_pos: usize = 0;
         let mut idx = 0;
-        while idx < bytes.len() {
-            let b = bytes[idx];
+        while idx < input.len() {
+            let b = input[idx];
             assert!(b > 0x20 && b < 0x7F);
             if b == b'@' {
                 at_count += 1;
@@ -166,47 +164,32 @@ fn proof_validate_domain_allowlist_ascii_bounded() {
         }
         assert_eq!(at_count, 1);
         assert!(at_pos > 0);
-        let domain = &s[at_pos + 1..];
-        assert!(domain.eq_ignore_ascii_case(allowed));
+        assert!(input[at_pos + 1..].eq_ignore_ascii_case(allowed));
     }
 }
 
-/// BOUNDED PROOF (arbitrary UTF-8 len <= 4): `validate_domain_allowlist_pure` never panics
-/// on multi-byte UTF-8 inputs.
-#[kani::proof]
-#[kani::unwind(6)]
-fn proof_validate_domain_allowlist_utf8_panic_free() {
-    let buf: [u8; 4] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= 4);
-    if let Ok(s) = core::str::from_utf8(&buf[..len]) {
-        let _ = validate_domain_allowlist_pure(s, "a.b");
-    }
-}
-
-/// BOUNDED PROOF (ASCII len <= 4): `mask_secrets_pure` never panics or slices out of bounds,
+/// BOUNDED PROOF 6 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// `mask_secrets_into_slice` never panics, always fits within `mask_max_out_len(len)` (<= 20 bytes),
 /// and never leaves raw `sk-`, `SSN-`, or `KEY-` tokens in its output.
 #[kani::proof]
-#[kani::unwind(12)]
-fn proof_mask_secrets_pure_bounded() {
-    let buf: [u8; 4] = kani::any();
+#[kani::unwind(22)]
+fn proof_mask_secrets_into_slice_bounded() {
+    let buf: [u8; 6] = kani::any();
     let len: usize = kani::any();
-    kani::assume(len <= 4);
-    for i in 0..4 {
-        if i < len {
-            kani::assume(buf[i] <= 0x7F);
-        }
-    }
-    let s = core::str::from_utf8(&buf[..len]).unwrap();
-    let out = mask_secrets_pure(s);
-    let ob = out.as_bytes();
-    let n = ob.len();
+    kani::assume(len <= 6);
+    let cap = mask_max_out_len(len);
+    assert!(cap <= 20);
+    let mut out = [0u8; 20];
+    let written = mask_secrets_into_slice(&buf[..len], &mut out[..cap])
+        .expect("mask_max_out_len must never overflow");
+    assert!(written <= cap);
+    let ob = &out[..written];
     let mut i = 0;
-    while i < n {
-        if i + 3 <= n {
+    while i < ob.len() {
+        if i + 3 <= ob.len() {
             assert!(!(ob[i] == b's' && ob[i + 1] == b'k' && ob[i + 2] == b'-'));
         }
-        if i + 4 <= n {
+        if i + 4 <= ob.len() {
             assert!(!(ob[i] == b'S' && ob[i + 1] == b'S' && ob[i + 2] == b'N' && ob[i + 3] == b'-'));
             assert!(!(ob[i] == b'K' && ob[i + 1] == b'E' && ob[i + 2] == b'Y' && ob[i + 3] == b'-'));
         }
@@ -214,39 +197,60 @@ fn proof_mask_secrets_pure_bounded() {
     }
 }
 
-/// BOUNDED PROOF (ASCII template len <= 4): `format_single_pass` never panics or overflows
-/// on arbitrary malformed or well-formed templates.
+/// BOUNDED PROOF 7 (arbitrary bytes 0x00..=0xFF, len <= 5): zero-allocation proof that
+/// `format_single_pass_into_slice` never panics or overflows and always fits within
+/// `format_max_out_len(len, max_val_len)` on arbitrary malformed or well-formed templates.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(10)]
 fn proof_format_single_pass_template_panic_free() {
-    let tbuf: [u8; 4] = kani::any();
+    let tbuf: [u8; 5] = kani::any();
     let tlen: usize = kani::any();
-    kani::assume(tlen <= 4);
-    for i in 0..4 {
-        if i < tlen {
-            kani::assume(tbuf[i] <= 0x7F);
-        }
-    }
-    let tmpl = core::str::from_utf8(&tbuf[..tlen]).unwrap();
-    let vals = [String::from("a"), String::from("b")];
-    let _ = format_single_pass(tmpl, &vals);
+    kani::assume(tlen <= 5);
+    let vals: [&[u8]; 2] = [b"v0", b"v1"];
+    let cap = format_max_out_len(tlen, 2);
+    assert!(cap <= 9);
+    let mut out = [0u8; 9];
+    let written = format_single_pass_into_slice(&tbuf[..tlen], &vals, &mut out[..cap])
+        .expect("format_max_out_len must never overflow");
+    assert!(written <= cap);
 }
 
-/// BOUNDED PROOF (ASCII value len <= 6): `format_single_pass` is strictly immune to
-/// second-pass placeholder injection when substituting arbitrary `v0` into `"{0}"`.
+/// BOUNDED PROOF 8 (arbitrary bytes 0x00..=0xFF, len <= 8): zero-allocation proof that
+/// `format_single_pass_into_slice` is strictly immune to second-pass placeholder injection
+/// when substituting arbitrary `v0` into `"{0}"`.
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_format_single_pass_no_placeholder_injection() {
+    let vbuf: [u8; 8] = kani::any();
+    let vlen: usize = kani::any();
+    kani::assume(vlen <= 8);
+    let v0 = &vbuf[..vlen];
+    let vals: [&[u8]; 2] = [v0, b"INJECTED"];
+    let cap = format_max_out_len(3, 8);
+    assert!(cap <= 11);
+    let mut out = [0u8; 11];
+    let written = format_single_pass_into_slice(b"{0}", &vals, &mut out[..cap])
+        .expect("format_max_out_len must never overflow");
+    assert_eq!(written, vlen);
+    assert_eq!(&out[..written], v0);
+}
+
+/// BOUNDED PROOF 9 (arbitrary bytes 0x00..=0xFF, len <= 6): zero-allocation proof that
+/// `parse_placeholder_index` never panics or overflows and returning `Some(_)` guarantees
+/// every input byte is an ASCII decimal digit.
 #[kani::proof]
 #[kani::unwind(8)]
-fn proof_format_single_pass_no_placeholder_injection() {
-    let vbuf: [u8; 6] = kani::any();
-    let vlen: usize = kani::any();
-    kani::assume(vlen <= 6);
-    for i in 0..6 {
-        if i < vlen {
-            kani::assume(vbuf[i] <= 0x7F);
+fn proof_parse_placeholder_index_bounded() {
+    let buf: [u8; 6] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 6);
+    let input = &buf[..len];
+    if parse_placeholder_index(input).is_some() {
+        assert!(!input.is_empty());
+        let mut i = 0;
+        while i < input.len() {
+            assert!(input[i].is_ascii_digit());
+            i += 1;
         }
     }
-    let v0 = core::str::from_utf8(&vbuf[..vlen]).unwrap();
-    let vals = [String::from(v0), String::from("X")];
-    let rendered = format_single_pass("{0}", &vals);
-    assert_eq!(rendered.as_str(), v0);
 }

@@ -19,30 +19,44 @@ pub struct ToolCallRecord {
     pub args: Vec<(String, String)>,
 }
 
-fn parse_placeholder_index(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn parse_placeholder_index(bytes: &[u8]) -> Option<usize> {
     if bytes.is_empty() {
         return None;
     }
     let mut acc: usize = 0;
-    for &b in bytes {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if !b.is_ascii_digit() {
             return None;
         }
         acc = acc.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+        i += 1;
     }
     Some(acc)
 }
 
-/// Pure single-pass template formatter.
+pub(crate) fn format_max_out_len(template_len: usize, max_val_len: usize) -> usize {
+    template_len.saturating_add((template_len / 3).saturating_mul(max_val_len))
+}
+
+/// Zero-allocation, UTF-8-preserving single-pass template formatter kernel.
 /// Values substituted for `{0}` are never re-scanned for `{1}` placeholders.
-pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
-    let bytes = template.as_bytes();
-    let mut out = String::with_capacity(bytes.len().saturating_add(16));
+pub(crate) fn format_single_pass_into_slice(
+    bytes: &[u8],
+    values: &[&[u8]],
+    out: &mut [u8],
+) -> Option<usize> {
     let mut i = 0;
+    let mut w = 0;
     while i < bytes.len() {
         if bytes[i] == b'{' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                out.push('{');
+                if w >= out.len() {
+                    return None;
+                }
+                out[w] = b'{';
+                w += 1;
                 i += 2;
                 continue;
             }
@@ -52,28 +66,57 @@ pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
             }
             if j < bytes.len() {
                 if let Some(idx) = parse_placeholder_index(&bytes[i + 1..j]) {
-                    if let Some(val) = values.get(idx) {
-                        out.push_str(val);
+                    if let Some(&val) = values.get(idx) {
+                        if out.len().saturating_sub(w) < val.len() {
+                            return None;
+                        }
+                        let mut k = 0;
+                        while k < val.len() {
+                            out[w + k] = val[k];
+                            k += 1;
+                        }
+                        w += val.len();
                     }
                 }
                 i = j + 1;
                 continue;
             }
         } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
-            out.push('}');
+            if w >= out.len() {
+                return None;
+            }
+            out[w] = b'}';
+            w += 1;
             i += 2;
             continue;
         }
-        if bytes[i] < 0x80 {
-            out.push(bytes[i] as char);
-            i += 1;
-        } else {
-            let ch = template[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+        if w >= out.len() {
+            return None;
         }
+        out[w] = bytes[i];
+        w += 1;
+        i += 1;
     }
-    out
+    Some(w)
+}
+
+/// Pure single-pass template formatter.
+pub(crate) fn format_single_pass(template: &str, values: &[String]) -> String {
+    let mut max_val_len = 0usize;
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(values.len());
+    for v in values {
+        let vb = v.as_bytes();
+        if vb.len() > max_val_len {
+            max_val_len = vb.len();
+        }
+        slices.push(vb);
+    }
+    let cap = format_max_out_len(template.len(), max_val_len);
+    let mut buf = vec![0u8; cap];
+    let written = format_single_pass_into_slice(template.as_bytes(), &slices, &mut buf)
+        .expect("format_max_out_len is an exact upper bound");
+    buf.truncate(written);
+    String::from_utf8(buf).expect("ASCII delimiters preserve UTF-8 validity")
 }
 
 fn match_secret_prefix(rest: &[u8]) -> Option<usize> {
@@ -111,11 +154,17 @@ fn match_secret_prefix(rest: &[u8]) -> Option<usize> {
     None
 }
 
-/// Pure single-loop string redactor: masks common prefixed secret/PII tokens with no external calls.
-pub(crate) fn mask_secrets_pure(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(bytes.len().saturating_add(16));
+pub(crate) fn mask_max_out_len(input_len: usize) -> usize {
+    (input_len / 3)
+        .saturating_mul(10)
+        .saturating_add(input_len % 3)
+}
+
+/// Zero-allocation, UTF-8-preserving single-loop redactor kernel.
+pub(crate) fn mask_secrets_into_slice(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+    let tag = b"[REDACTED]";
     let mut i = 0;
+    let mut w = 0;
     let mut in_secret = false;
     while i < bytes.len() {
         if in_secret {
@@ -127,24 +176,42 @@ pub(crate) fn mask_secrets_pure(input: &str) -> String {
             in_secret = false;
         }
         if let Some(plen) = match_secret_prefix(&bytes[i..]) {
-            out.push_str("[REDACTED]");
+            if out.len().saturating_sub(w) < tag.len() {
+                return None;
+            }
+            let mut k = 0;
+            while k < tag.len() {
+                out[w + k] = tag[k];
+                k += 1;
+            }
+            w += tag.len();
             i += plen;
             in_secret = true;
-        } else if bytes[i] < 0x80 {
-            out.push(bytes[i] as char);
-            i += 1;
         } else {
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            if w >= out.len() {
+                return None;
+            }
+            out[w] = bytes[i];
+            w += 1;
+            i += 1;
         }
     }
-    out
+    Some(w)
 }
 
-/// Pure ASCII-byte string validator for `domain_allowlist(<domain>)` with no external calls.
-pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) -> bool {
-    let bytes = val.as_bytes();
+/// Pure string redactor: masks common prefixed secret/PII tokens with no external calls.
+pub(crate) fn mask_secrets_pure(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let cap = mask_max_out_len(bytes.len());
+    let mut buf = vec![0u8; cap];
+    let written = mask_secrets_into_slice(bytes, &mut buf)
+        .expect("mask_max_out_len is an exact upper bound");
+    buf.truncate(written);
+    String::from_utf8(buf).expect("ASCII secret prefixes preserve UTF-8 validity")
+}
+
+/// Zero-allocation byte-slice validator for `domain_allowlist(<domain>)`.
+pub(crate) fn validate_domain_allowlist_bytes(bytes: &[u8], allowed_domain: &[u8]) -> bool {
     let mut at_pos: Option<usize> = None;
     let mut i = 0;
     while i < bytes.len() {
@@ -172,7 +239,12 @@ pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) ->
         }
         j += 1;
     }
-    bytes[at + 1..].eq_ignore_ascii_case(allowed_domain.as_bytes())
+    bytes[at + 1..].eq_ignore_ascii_case(allowed_domain)
+}
+
+/// Pure ASCII-byte string validator for `domain_allowlist(<domain>)` with no external calls.
+pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) -> bool {
+    validate_domain_allowlist_bytes(val.as_bytes(), allowed_domain.as_bytes())
 }
 
 /// Deterministic offline mocked executor. Only accepts a statically verified `CheckedProgram`.

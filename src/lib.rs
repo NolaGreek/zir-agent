@@ -1,3 +1,108 @@
+//! Zero-dependency Rust library for 2-axis Information-Flow Control (IFC) verification,
+//! structured program-counter (`pc`) taint tracking, bounded `@for_each` batch iteration,
+//! strict `zir-plan/v1` JSON tool plans, deterministic offline repair, and a stateless
+//! MCP `2026-07-28` JSON-RPC 2.0 policy gate.
+//!
+//! # Security Model
+//!
+//! - **Default-deny capability manifest:** Programs may only bind (`use`) sources and tools
+//!   declared in the host-owned manifest, subject to linear `max_uses` budgets.
+//! - **Two-axis lattice:** Confidentiality (`Public < Private`) and Integrity
+//!   (`Trusted < Untrusted`) are tracked independently across values and control-flow `pc`.
+//! - **Single source of truth:** Both `.zir` text programs and `zir-plan/v1` JSON plans compile
+//!   into the same `ir::Program` AST and pass through `checker::check_program`.
+//!
+//! # Quick Start: Verify & Execute a `.zir` Program
+//!
+//! ```
+//! use zir_agent::{execute_mock, parse_fixtures, verify_source};
+//!
+//! let manifest = r#"
+//! [caps."cap.src.inbound_email"]
+//! kind = "source"
+//! type = "Record"
+//! confidentiality = "Public"
+//! integrity = "Untrusted"
+//! max_uses = 1
+//!
+//! [caps."cap.tool.send_email"]
+//! kind = "tool"
+//! args = ["to:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+//! allowed_redactors = []
+//! allowed_validators = ["domain_allowlist(support.example.com)"]
+//! max_uses = 1
+//! "#;
+//!
+//! let ir = r#"
+//! use $email: cap.src.inbound_email
+//! use $send:  cap.tool.send_email
+//!
+//! %0 = @read     $email
+//! %1 = @get      %0 reply_to
+//! %2 = @validate %1 domain_allowlist(support.example.com)
+//! %3 = @get      %0 summary
+//!      @call     $send to=%2 body=%3
+//! "#;
+//!
+//! let checked = verify_source(ir, manifest).expect("valid IR must verify");
+//! let fixtures = parse_fixtures(
+//!     "[fixtures.\"cap.src.inbound_email\"]\nreply_to = \"agent@support.example.com\"\nsummary = \"Hello\"\n",
+//! )
+//! .unwrap();
+//! let calls = execute_mock(&checked, &fixtures).expect("benign fixture executes");
+//! assert_eq!(calls.len(), 1);
+//! assert_eq!(calls[0].tool_name, "cap.tool.send_email");
+//! ```
+//!
+//! # Quick Start: Verify a `zir-plan/v1` JSON Plan & Call the MCP Policy Gate
+//!
+//! ```
+//! use zir_agent::{
+//!     handle_mcp_request, parse_json, parse_manifest, verify_json_plan, JsonValue, McpConfig,
+//! };
+//!
+//! let manifest_src = r#"
+//! [caps."cap.src.inbound_email"]
+//! kind = "source"
+//! type = "Record"
+//! confidentiality = "Public"
+//! integrity = "Untrusted"
+//! max_uses = 1
+//!
+//! [caps."cap.tool.send_email"]
+//! kind = "tool"
+//! args = ["to:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+//! allowed_redactors = []
+//! allowed_validators = ["domain_allowlist(support.example.com)"]
+//! max_uses = 1
+//! "#;
+//!
+//! let plan_json = r#"{
+//!   "schema_version": "zir-plan/v1",
+//!   "uses": { "$email": "cap.src.inbound_email", "$send": "cap.tool.send_email" },
+//!   "steps": [
+//!     { "op": "read", "dst": "%0", "cap": "$email" },
+//!     { "op": "get", "dst": "%1", "src": "%0", "field": "reply_to" },
+//!     { "op": "validate", "dst": "%2", "src": "%1", "policy": "domain_allowlist(support.example.com)" },
+//!     { "op": "get", "dst": "%3", "src": "%0", "field": "summary" },
+//!     { "op": "call", "cap": "$send", "args": { "to": "%2", "body": "%3" } }
+//!   ]
+//! }"#;
+//!
+//! assert!(verify_json_plan(plan_json, manifest_src).is_ok());
+//!
+//! let manifest = parse_manifest(manifest_src).unwrap();
+//! let req = format!(
+//!     "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"zir.check_plan\",\"arguments\":{{\"plan\":{}}}}}}}",
+//!     plan_json
+//! );
+//! let resp = parse_json(&handle_mcp_request(&req, &manifest, None, McpConfig::default())).unwrap();
+//! assert_eq!(
+//!     resp.as_object().unwrap()["result"].as_object().unwrap()["isError"],
+//!     JsonValue::Bool(false)
+//! );
+//! ```
+
 #![forbid(unsafe_code)]
 
 pub mod checker;
@@ -18,9 +123,9 @@ mod proofs;
 pub use checker::{check_program, CapUsage, CheckedProgram, CheckedStep, RegState};
 pub use exec::{execute_mock, ToolCallRecord};
 pub use fuzz::{
-    run_bench, run_fuzz, run_fuzz_random_manifests, verify_dynamic_noninterference_oracle,
-    verify_noninterference_oracle, BenchReport,
-    Counterexample, FuzzReport, OracleOutcome,
+    run_bench, run_fuzz, run_fuzz_random_manifests, run_plan_parity_check,
+    verify_dynamic_noninterference_oracle, verify_noninterference_oracle, BenchReport,
+    Counterexample, FuzzReport, OracleOutcome, ParityMismatch, PlanParityReport,
 };
 pub use ir::{parse_ir, CapUse, Instruction, Op, Program, MAX_CONTROL_DEPTH, MAX_IF_DEPTH, MAX_LOOP_DEPTH};
 pub use json::{
@@ -37,8 +142,8 @@ pub use mcp::{
     JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION,
 };
 pub use plan::{
-    check_plan_nesting, compile_json_plan_value, parse_json_fixtures, parse_json_fixtures_value,
-    parse_json_plan, verify_json_plan, PLAN_SCHEMA_VERSION,
+    check_plan_nesting, compile_json_plan_value, ir_to_json_plan, parse_json_fixtures,
+    parse_json_fixtures_value, parse_json_plan, verify_json_plan, PLAN_SCHEMA_VERSION,
 };
 pub use repair::{
     parse_diagnostic_json, repair_source, ParsedDiagnosticJson, ParsedRepairPayload, RepairReport,
@@ -49,7 +154,43 @@ pub use types::{
     Integrity, PcLabels, RedactorKind, RepairHint, ValueType, MAX_LIST_LEN,
 };
 
-/// Parses a host capability manifest and `.zir` program and runs full 2-axis IFC + `pc`-taint verification.
+/// Parses a host capability manifest TOML and `.zir` program and runs full 2-axis IFC + `pc`-taint verification.
+///
+/// # Example
+///
+/// ```
+/// use zir_agent::{repair_source, verify_source};
+///
+/// let manifest = r#"
+/// [caps."cap.src.inbound_email"]
+/// kind = "source"
+/// type = "Record"
+/// confidentiality = "Public"
+/// integrity = "Untrusted"
+/// max_uses = 1
+///
+/// [caps."cap.tool.send_email"]
+/// kind = "tool"
+/// args = ["to:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+/// allowed_redactors = []
+/// allowed_validators = ["domain_allowlist(support.example.com)"]
+/// max_uses = 1
+/// "#;
+///
+/// let broken = r#"
+/// use $email: cap.src.inbound_email
+/// use $send:  cap.tool.send_email
+/// %0 = @read $email
+/// %1 = @get  %0 reply_to
+/// %2 = @get  %0 summary
+///      @call $send to=%1 body=%2
+/// "#;
+///
+/// assert_eq!(verify_source(broken, manifest).unwrap_err().code, "E_INTEG_VIOLATION");
+/// let report = repair_source(broken, manifest, 4);
+/// assert!(report.repaired);
+/// assert!(verify_source(&report.final_ir, manifest).is_ok());
+/// ```
 pub fn verify_source(ir_src: &str, manifest_src: &str) -> Result<CheckedProgram, Diagnostic> {
     let host_manifest = manifest::parse_manifest(manifest_src)?;
     let prog = ir::parse_ir(ir_src)?;
@@ -2373,6 +2514,125 @@ use $send:  cap.tool.send_email
         assert_eq!(
             inline_calls[0].as_object().unwrap()["args"].as_object().unwrap()["body"].as_str(),
             Some("Tier=Gold | Summary=Inline")
+        );
+    }
+
+    #[test]
+    fn randomized_500_case_zir_vs_json_plan_differential_parity() {
+        use crate::fuzz::run_plan_parity_check;
+
+        let report = run_plan_parity_check(42, 500);
+        assert!(
+            report.mismatch.is_none(),
+            "unexpected .zir <-> zir-plan/v1 parity mismatch: {:?}",
+            report.mismatch
+        );
+        assert_eq!(report.total_cases, 500);
+        assert!(report.both_ok >= 150, "expected >=150 passing parity cases, got {}", report.both_ok);
+        assert!(report.both_err >= 200, "expected >=200 rejected parity cases, got {}", report.both_err);
+        assert!(report.exec_ok_matched >= 300);
+        assert!(report.exec_halt_matched >= 100);
+        assert!(report.for_each_cases >= 15);
+    }
+
+    #[test]
+    fn runtime_list_len_halt_parity_between_zir_and_json_plan() {
+        use crate::plan::{ir_to_json_plan, parse_json_fixtures, verify_json_plan};
+
+        let zir = r#"
+use $batch: cap.src.ticket_batch
+use $audit: cap.tool.audit_log
+%0 = @read $batch
+@for_each %item in %0
+  %1 = @get %item summary
+  @call $audit entry=%1
+@end
+"#;
+        let prog = parse_ir(zir).unwrap();
+        let json_plan = ir_to_json_plan(&prog);
+
+        let cz = verify_source(zir, BATCH_MANIFEST).unwrap();
+        let cj = verify_json_plan(&json_plan, BATCH_MANIFEST).unwrap();
+
+        let oversized = parse_json_fixtures(
+            r#"{"cap.src.ticket_batch":[{"summary":"1"},{"summary":"2"},{"summary":"3"},{"summary":"4"},{"summary":"5"}]}"#,
+        )
+        .unwrap();
+        let ez = execute_mock(&cz, &oversized).unwrap_err();
+        let ej = execute_mock(&cj, &oversized).unwrap_err();
+        assert_eq!(ez.code, "E_RUNTIME_LIST_LEN");
+        assert_eq!(ej.code, "E_RUNTIME_LIST_LEN");
+    }
+
+    #[test]
+    fn bundled_zir_plan_v1_schema_parses_strictly_and_covers_all_opcodes() {
+        use crate::json::parse_json;
+        use crate::plan::PLAN_SCHEMA_VERSION;
+
+        let raw_schema = include_str!("../schemas/zir-plan-v1.schema.json");
+        let parsed = parse_json(raw_schema)
+            .expect("schemas/zir-plan-v1.schema.json must parse strictly via RFC 8259 parser");
+        let root = parsed.as_object().expect("schema root must be an object");
+        assert_eq!(
+            root["$schema"].as_str(),
+            Some("https://json-schema.org/draft/2020-12/schema")
+        );
+        assert_eq!(
+            root["additionalProperties"],
+            crate::json::JsonValue::Bool(false)
+        );
+        assert_eq!(
+            root["properties"].as_object().unwrap()["schema_version"]
+                .as_object()
+                .unwrap()["const"]
+                .as_str(),
+            Some(PLAN_SCHEMA_VERSION)
+        );
+
+        let defs = root["$defs"].as_object().expect("schema must contain $defs");
+        for (def_name, op_name) in [
+            ("read_step", "read"),
+            ("const_step", "const"),
+            ("get_step", "get"),
+            ("fmt_step", "fmt"),
+            ("select_eq_step", "select_eq"),
+            ("redact_step", "redact"),
+            ("validate_step", "validate"),
+            ("call_step", "call"),
+            ("if_eq_step", "if_eq"),
+            ("for_each_step", "for_each"),
+        ] {
+            let step_def = defs[def_name].as_object().unwrap();
+            assert_eq!(
+                step_def["additionalProperties"],
+                crate::json::JsonValue::Bool(false),
+                "step def {} must set additionalProperties: false",
+                def_name
+            );
+            assert_eq!(
+                step_def["properties"].as_object().unwrap()["op"]
+                    .as_object()
+                    .unwrap()["const"]
+                    .as_str(),
+                Some(op_name)
+            );
+        }
+
+        let host = include_str!("../examples/host.toml");
+        let host_batch = include_str!("../examples/host_batch.toml");
+        assert!(verify_json_plan(include_str!("../examples/plan_triage.json"), host).is_ok());
+        assert!(verify_json_plan(include_str!("../examples/plan_triage_batch.json"), host_batch).is_ok());
+        assert_eq!(
+            verify_json_plan(include_str!("../examples/plan_bad_pc_conf.json"), host)
+                .unwrap_err()
+                .code,
+            "E_PC_CONF_LEAK"
+        );
+        assert_eq!(
+            verify_json_plan(include_str!("../examples/plan_bad_loop_budget.json"), host_batch)
+                .unwrap_err()
+                .code,
+            "E_CAP_EXHAUSTED"
         );
     }
 }

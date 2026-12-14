@@ -1,7 +1,8 @@
 use crate::checker::{check_program, CheckedProgram};
 use crate::exec::{execute_mock, ToolCallRecord};
 use crate::ir::{parse_ir, Instruction, Op};
-use crate::manifest::{parse_manifest, CapSpec, Fixtures, HostManifest};
+use crate::manifest::{parse_manifest, CapKind, CapSpec, Fixtures, HostManifest};
+use crate::plan::{ir_to_json_plan, parse_json_plan};
 use crate::types::{json_escape, parse_keep_fields_policy, Confidentiality, Diagnostic, Integrity, ValueType};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -1925,5 +1926,242 @@ pub fn run_fuzz_random_manifests(seed: u64, cases: usize) -> FuzzReport {
         rejections_by_code,
         elapsed_ms,
         counterexample,
+    }
+}
+
+
+// ============================================================================
+// Randomized `.zir` <-> `zir-plan/v1` Differential Parity Suite (v1.0.0)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParityMismatch {
+    pub case_index: usize,
+    pub kind: &'static str,
+    pub detail: String,
+    pub zir_program: String,
+    pub json_plan: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanParityReport {
+    pub seed: u64,
+    pub total_cases: usize,
+    pub both_ok: usize,
+    pub both_err: usize,
+    pub exec_ok_matched: usize,
+    pub exec_halt_matched: usize,
+    pub for_each_cases: usize,
+    pub mismatch: Option<ParityMismatch>,
+}
+
+fn normalize_cap_usage(
+    checked: &CheckedProgram,
+) -> BTreeMap<String, (String, CapKind, usize, usize)> {
+    checked
+        .cap_usage
+        .iter()
+        .map(|c| {
+            (
+                c.cap_id.clone(),
+                (c.manifest_name.clone(), c.kind, c.used, c.max_uses),
+            )
+        })
+        .collect()
+}
+
+fn normalize_calls(calls: &[ToolCallRecord]) -> Vec<(String, String, BTreeMap<String, String>)> {
+    calls
+        .iter()
+        .map(|c| {
+            (
+                c.cap_id.clone(),
+                c.tool_name.clone(),
+                c.args.iter().cloned().collect(),
+            )
+        })
+        .collect()
+}
+
+/// Runs a deterministic differential parity suite comparing `.zir` programs against their
+/// serialized `zir-plan/v1` JSON counterparts across randomized multi-tool manifests
+/// (covering `Record`, `List<Record>`, `@select_eq`, `@if_eq`, `@for_each`, and all error codes).
+///
+/// Verifies 100% agreement on:
+/// - static verdict (`Ok` vs. `Err`),
+/// - diagnostic `code` and `repair.is_some()` on rejection,
+/// - normalized `CapUsage` totals,
+/// - BTreeMap-normalized mocked tool-call transcripts on `Ok` execution, and
+/// - exact runtime error code equality (e.g. `E_RUNTIME_VALIDATE`) when mocked execution halts.
+pub fn run_plan_parity_check(seed: u64, cases: usize) -> PlanParityReport {
+    let mut rng = SplitMix64::new(seed);
+    let mut both_ok = 0usize;
+    let mut both_err = 0usize;
+    let mut exec_ok_matched = 0usize;
+    let mut exec_halt_matched = 0usize;
+    let mut for_each_cases = 0usize;
+    let mut mismatch: Option<ParityMismatch> = None;
+
+    for idx in 0..cases {
+        let (manifest, sources, tools) = generate_random_manifest(&mut rng);
+        let zir_src = generate_program_for_random_manifest(&mut rng, &sources, &tools, idx % 2);
+        let prog_zir = parse_ir(&zir_src).expect("generated .zir must parse cleanly");
+        let plan_json = ir_to_json_plan(&prog_zir);
+        let prog_json = match parse_json_plan(&plan_json) {
+            Ok(p) => p,
+            Err(e) => {
+                mismatch = Some(ParityMismatch {
+                    case_index: idx,
+                    kind: "JSON_PLAN_PARSE_ERROR",
+                    detail: format!("ir_to_json_plan output failed parse_json_plan: {}", e),
+                    zir_program: zir_src,
+                    json_plan: plan_json,
+                });
+                break;
+            }
+        };
+
+        let res_zir = check_program(&prog_zir, &manifest);
+        let res_json = check_program(&prog_json, &manifest);
+
+        match (res_zir, res_json) {
+            (Err(dz), Err(dj)) => {
+                if dz.code != dj.code || dz.repair.is_some() != dj.repair.is_some() {
+                    mismatch = Some(ParityMismatch {
+                        case_index: idx,
+                        kind: "STATIC_ERR_MISMATCH",
+                        detail: format!(
+                            ".zir err=({}, repair={}) vs json err=({}, repair={})",
+                            dz.code,
+                            dz.repair.is_some(),
+                            dj.code,
+                            dj.repair.is_some()
+                        ),
+                        zir_program: zir_src,
+                        json_plan: plan_json,
+                    });
+                    break;
+                }
+                both_err += 1;
+            }
+            (Ok(cz), Ok(cj)) => {
+                if normalize_cap_usage(&cz) != normalize_cap_usage(&cj) {
+                    mismatch = Some(ParityMismatch {
+                        case_index: idx,
+                        kind: "CAP_USAGE_MISMATCH",
+                        detail: format!(
+                            "cap_usage diverged: zir={:?} vs json={:?}",
+                            normalize_cap_usage(&cz),
+                            normalize_cap_usage(&cj)
+                        ),
+                        zir_program: zir_src,
+                        json_plan: plan_json,
+                    });
+                    break;
+                }
+                let (_, _, _, has_for_each) = scan_ast_features(&cz.instructions);
+                if has_for_each {
+                    for_each_cases += 1;
+                }
+
+                for mode in [
+                    DynamicFixtureMode::ConfA,
+                    DynamicFixtureMode::ConfB,
+                    DynamicFixtureMode::Injected,
+                ] {
+                    let fix = build_dynamic_fixtures(&manifest, mode);
+                    match (execute_mock(&cz, &fix), execute_mock(&cj, &fix)) {
+                        (Ok(calls_z), Ok(calls_j)) => {
+                            if normalize_calls(&calls_z) != normalize_calls(&calls_j) {
+                                mismatch = Some(ParityMismatch {
+                                    case_index: idx,
+                                    kind: "EXEC_TRANSCRIPT_MISMATCH",
+                                    detail: format!(
+                                        "transcripts diverged: zir={:?} vs json={:?}",
+                                        normalize_calls(&calls_z),
+                                        normalize_calls(&calls_j)
+                                    ),
+                                    zir_program: zir_src.clone(),
+                                    json_plan: plan_json.clone(),
+                                });
+                                break;
+                            }
+                            exec_ok_matched += 1;
+                        }
+                        (Err(ez), Err(ej)) => {
+                            if ez.code != ej.code {
+                                mismatch = Some(ParityMismatch {
+                                    case_index: idx,
+                                    kind: "RUNTIME_ERR_CODE_MISMATCH",
+                                    detail: format!(
+                                        "runtime halt codes diverged: zir={} vs json={}",
+                                        ez.code, ej.code
+                                    ),
+                                    zir_program: zir_src.clone(),
+                                    json_plan: plan_json.clone(),
+                                });
+                                break;
+                            }
+                            exec_halt_matched += 1;
+                        }
+                        (Ok(_), Err(ej)) => {
+                            mismatch = Some(ParityMismatch {
+                                case_index: idx,
+                                kind: "RUNTIME_OUTCOME_MISMATCH",
+                                detail: format!(".zir executed OK while JSON halted with {}", ej.code),
+                                zir_program: zir_src.clone(),
+                                json_plan: plan_json.clone(),
+                            });
+                            break;
+                        }
+                        (Err(ez), Ok(_)) => {
+                            mismatch = Some(ParityMismatch {
+                                case_index: idx,
+                                kind: "RUNTIME_OUTCOME_MISMATCH",
+                                detail: format!(".zir halted with {} while JSON executed OK", ez.code),
+                                zir_program: zir_src.clone(),
+                                json_plan: plan_json.clone(),
+                            });
+                            break;
+                        }
+                    }
+                }
+                if mismatch.is_some() {
+                    break;
+                }
+                both_ok += 1;
+            }
+            (Ok(_), Err(dj)) => {
+                mismatch = Some(ParityMismatch {
+                    case_index: idx,
+                    kind: "STATIC_VERDICT_MISMATCH",
+                    detail: format!(".zir passed while JSON plan failed with {}", dj.code),
+                    zir_program: zir_src,
+                    json_plan: plan_json,
+                });
+                break;
+            }
+            (Err(dz), Ok(_)) => {
+                mismatch = Some(ParityMismatch {
+                    case_index: idx,
+                    kind: "STATIC_VERDICT_MISMATCH",
+                    detail: format!(".zir failed with {} while JSON plan passed", dz.code),
+                    zir_program: zir_src,
+                    json_plan: plan_json,
+                });
+                break;
+            }
+        }
+    }
+
+    PlanParityReport {
+        seed,
+        total_cases: both_ok + both_err,
+        both_ok,
+        both_err,
+        exec_ok_matched,
+        exec_halt_matched,
+        for_each_cases,
+        mismatch,
     }
 }

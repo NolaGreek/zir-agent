@@ -2,7 +2,7 @@ use crate::checker::{check_program, CheckedProgram};
 use crate::ir::{CapUse, Instruction, Op, Program, MAX_CONTROL_DEPTH, MAX_LOOP_DEPTH};
 use crate::json::{parse_json, JsonValue};
 use crate::manifest::{parse_manifest, Fixtures};
-use crate::types::Diagnostic;
+use crate::types::{json_escape, Diagnostic};
 use std::collections::BTreeMap;
 
 pub const PLAN_SCHEMA_VERSION: &str = "zir-plan/v1";
@@ -558,4 +558,162 @@ pub fn parse_json_fixtures_value(root: &JsonValue) -> Result<Fixtures, Diagnosti
 pub fn parse_json_fixtures(src: &str) -> Result<Fixtures, Diagnostic> {
     let val = parse_json(src).map_err(|e| Diagnostic::new("E_FIXTURE", 0, e.to_string()))?;
     parse_json_fixtures_value(&val)
+}
+
+
+fn serialize_steps_json(steps: &[Instruction], out: &mut String) {
+    out.push('[');
+    for (idx, inst) in steps.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match &inst.op {
+            Op::Read { cap_id } => {
+                let dst = inst.dst.as_deref().unwrap_or("");
+                out.push_str(&format!(
+                    "{{\"op\":\"read\",\"dst\":\"{}\",\"cap\":\"{}\"}}",
+                    json_escape(dst),
+                    json_escape(cap_id)
+                ));
+            }
+            Op::Const { value } => {
+                let dst = inst.dst.as_deref().unwrap_or("");
+                out.push_str(&format!(
+                    "{{\"op\":\"const\",\"dst\":\"{}\",\"value\":\"{}\"}}",
+                    json_escape(dst),
+                    json_escape(value)
+                ));
+            }
+            Op::Get { src, field } => {
+                let dst = inst.dst.as_deref().unwrap_or("");
+                out.push_str(&format!(
+                    "{{\"op\":\"get\",\"dst\":\"{}\",\"src\":\"{}\",\"field\":\"{}\"}}",
+                    json_escape(dst),
+                    json_escape(src),
+                    json_escape(field)
+                ));
+            }
+            Op::Fmt { template, args } => {
+                let dst = inst.dst.as_deref().unwrap_or("");
+                out.push_str(&format!(
+                    "{{\"op\":\"fmt\",\"dst\":\"{}\",\"template\":\"{}\",\"args\":[",
+                    json_escape(dst),
+                    json_escape(template)
+                ));
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push('"');
+                    out.push_str(&json_escape(a));
+                    out.push('"');
+                }
+                out.push_str("]}");
+            }
+            Op::SelectEq {
+                lhs,
+                rhs,
+                on_true,
+                on_false,
+            } => {
+                let dst = inst.dst.as_deref().unwrap_or("");
+                out.push_str(&format!(
+                    "{{\"op\":\"select_eq\",\"dst\":\"{}\",\"lhs\":\"{}\",\"rhs\":\"{}\",\"on_true\":\"{}\",\"on_false\":\"{}\"}}",
+                    json_escape(dst),
+                    json_escape(lhs),
+                    json_escape(rhs),
+                    json_escape(on_true),
+                    json_escape(on_false)
+                ));
+            }
+            Op::Redact { src, policy_id } => {
+                let dst = inst.dst.as_deref().unwrap_or("");
+                out.push_str(&format!(
+                    "{{\"op\":\"redact\",\"dst\":\"{}\",\"src\":\"{}\",\"policy\":\"{}\"}}",
+                    json_escape(dst),
+                    json_escape(src),
+                    json_escape(policy_id)
+                ));
+            }
+            Op::Validate { src, policy_id } => {
+                let dst = inst.dst.as_deref().unwrap_or("");
+                out.push_str(&format!(
+                    "{{\"op\":\"validate\",\"dst\":\"{}\",\"src\":\"{}\",\"policy\":\"{}\"}}",
+                    json_escape(dst),
+                    json_escape(src),
+                    json_escape(policy_id)
+                ));
+            }
+            Op::Call { cap_id, args } => {
+                out.push_str(&format!(
+                    "{{\"op\":\"call\",\"cap\":\"{}\",\"args\":{{",
+                    json_escape(cap_id)
+                ));
+                for (i, (k, v)) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!("\"{}\":\"{}\"", json_escape(k), json_escape(v)));
+                }
+                out.push_str("}}");
+            }
+            Op::IfEq {
+                lhs,
+                rhs,
+                then_body,
+                else_body,
+                else_line,
+            } => {
+                out.push_str(&format!(
+                    "{{\"op\":\"if_eq\",\"lhs\":\"{}\",\"rhs\":\"{}\",\"then\":",
+                    json_escape(lhs),
+                    json_escape(rhs)
+                ));
+                serialize_steps_json(then_body, out);
+                if !else_body.is_empty() || else_line.is_some() {
+                    out.push_str(",\"else\":");
+                    serialize_steps_json(else_body, out);
+                }
+                out.push('}');
+            }
+            Op::ForEach {
+                item_reg,
+                list_reg,
+                body,
+            } => {
+                out.push_str(&format!(
+                    "{{\"op\":\"for_each\",\"item\":\"{}\",\"list\":\"{}\",\"body\":",
+                    json_escape(item_reg),
+                    json_escape(list_reg)
+                ));
+                serialize_steps_json(body, out);
+                out.push('}');
+            }
+        }
+    }
+    out.push(']');
+}
+
+/// Deterministically serializes an `ir::Program` AST into a strict `zir-plan/v1` JSON string.
+/// Used by callers wanting to round-trip `.zir` programs and by the `.zir` <-> `zir-plan/v1`
+/// differential parity suite.
+pub fn ir_to_json_plan(prog: &Program) -> String {
+    let mut out = String::new();
+    out.push_str("{\"schema_version\":\"");
+    out.push_str(PLAN_SCHEMA_VERSION);
+    out.push_str("\",\"uses\":{");
+    for (idx, u) in prog.uses.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "\"{}\":\"{}\"",
+            json_escape(&u.cap_id),
+            json_escape(&u.manifest_name)
+        ));
+    }
+    out.push_str("},\"steps\":");
+    serialize_steps_json(&prog.instructions, &mut out);
+    out.push('}');
+    out
 }

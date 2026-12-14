@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/NolaGreek/zir-agent/blob/main/schemas/zir-plan-v1.schema.json",
+  "title": "zir-agent JSON Tool Plan (zir-plan/v1)",
+  "description": "Strict JSON tool-plan schema compiled directly into zir-agent's 2-axis IFC SSA IR. Rejects unknown properties (additionalProperties: false) so untrusted plans cannot smuggle security labels or capability budgets.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "uses",
+    "steps"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "zir-plan/v1"
+    },
+    "uses": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^\\$[A-Za-z0-9_]+$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[^\\s]+$"
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    }
+  },
+  "$defs": {
+    "reg": {
+      "type": "string",
+      "pattern": "^%[A-Za-z0-9_]+$"
+    },
+    "cap": {
+      "type": "string",
+      "pattern": "^\\$[A-Za-z0-9_]+$"
+    },
+    "ident": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]+$"
+    },
+    "step": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/read_step"
+        },
+        {
+          "$ref": "#/$defs/const_step"
+        },
+        {
+          "$ref": "#/$defs/get_step"
+        },
+        {
+          "$ref": "#/$defs/fmt_step"
+        },
+        {
+          "$ref": "#/$defs/select_eq_step"
+        },
+        {
+          "$ref": "#/$defs/redact_step"
+        },
+        {
+          "$ref": "#/$defs/validate_step"
+        },
+        {
+          "$ref": "#/$defs/call_step"
+        },
+        {
+          "$ref": "#/$defs/if_eq_step"
+        },
+        {
+          "$ref": "#/$defs/for_each_step"
+        }
+      ]
+    },
+    "read_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "dst",
+        "cap"
+      ],
+      "properties": {
+        "op": {
+          "const": "read"
+        },
+        "dst": {
+          "$ref": "#/$defs/reg"
+        },
+        "cap": {
+          "$ref": "#/$defs/cap"
+        }
+      }
+    },
+    "const_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "dst",
+        "value"
+      ],
+      "properties": {
+        "op": {
+          "const": "const"
+        },
+        "dst": {
+          "$ref": "#/$defs/reg"
+        },
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "get_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "dst",
+        "src",
+        "field"
+      ],
+      "properties": {
+        "op": {
+          "const": "get"
+        },
+        "dst": {
+          "$ref": "#/$defs/reg"
+        },
+        "src": {
+          "$ref": "#/$defs/reg"
+        },
+        "field": {
+          "$ref": "#/$defs/ident"
+        }
+      }
+    },
+    "fmt_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "dst",
+        "template"
+      ],
+      "properties": {
+        "op": {
+          "const": "fmt"
+        },
+        "dst": {
+          "$ref": "#/$defs/reg"
+        },
+        "template": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reg"
+          }
+        }
+      }
+    },
+    "select_eq_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "dst",
+        "lhs",
+        "rhs",
+        "on_true",
+        "on_false"
+      ],
+      "properties": {
+        "op": {
+          "const": "select_eq"
+        },
+        "dst": {
+          "$ref": "#/$defs/reg"
+        },
+        "lhs": {
+          "$ref": "#/$defs/reg"
+        },
+        "rhs": {
+          "$ref": "#/$defs/reg"
+        },
+        "on_true": {
+          "$ref": "#/$defs/reg"
+        },
+        "on_false": {
+          "$ref": "#/$defs/reg"
+        }
+      }
+    },
+    "redact_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "dst",
+        "src",
+        "policy"
+      ],
+      "properties": {
+        "op": {
+          "const": "redact"
+        },
+        "dst": {
+          "$ref": "#/$defs/reg"
+        },
+        "src": {
+          "$ref": "#/$defs/reg"
+        },
+        "policy": {
+          "type": "string"
+        }
+      }
+    },
+    "validate_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "dst",
+        "src",
+        "policy"
+      ],
+      "properties": {
+        "op": {
+          "const": "validate"
+        },
+        "dst": {
+          "$ref": "#/$defs/reg"
+        },
+        "src": {
+          "$ref": "#/$defs/reg"
+        },
+        "policy": {
+          "type": "string"
+        }
+      }
+    },
+    "call_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "cap",
+        "args"
+      ],
+      "properties": {
+        "op": {
+          "const": "call"
+        },
+        "cap": {
+          "$ref": "#/$defs/cap"
+        },
+        "args": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/ident"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/reg"
+          }
+        }
+      }
+    },
+    "if_eq_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "lhs",
+        "rhs",
+        "then"
+      ],
+      "properties": {
+        "op": {
+          "const": "if_eq"
+        },
+        "lhs": {
+          "$ref": "#/$defs/reg"
+        },
+        "rhs": {
+          "$ref": "#/$defs/reg"
+        },
+        "then": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        },
+        "else": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        }
+      }
+    },
+    "for_each_step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "item",
+        "list",
+        "body"
+      ],
+      "properties": {
+        "op": {
+          "const": "for_each"
+        },
+        "item": {
+          "$ref": "#/$defs/reg"
+        },
+        "list": {
+          "$ref": "#/$defs/reg"
+        },
+        "body": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        }
+      }
+    }
+  }
+}

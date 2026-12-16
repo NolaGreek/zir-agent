@@ -13,6 +13,8 @@ on:
       - 'src/json.rs'
       - 'src/plan.rs'
       - 'src/mcp.rs'
+      - 'src/manifest.rs'
+      - 'src/scanner.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
   pull_request:
@@ -25,6 +27,8 @@ on:
       - 'src/json.rs'
       - 'src/plan.rs'
       - 'src/mcp.rs'
+      - 'src/manifest.rs'
+      - 'src/scanner.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
 

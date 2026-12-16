@@ -118,6 +118,10 @@ jobs:
           grep -q '"id":6,"error":{"code":-32602' /tmp/mcp_out.jsonl
           grep -q '"id":null,"error":{"code":-32600' /tmp/mcp_out.jsonl
           grep -q '"id":null,"error":{"code":-32700' /tmp/mcp_out.jsonl
+      - name: Verify opt-in Public-argument egress secret scanner (--scan-public-egress-secrets)
+        run: |
+          cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --scan-public-egress-secrets
+          ! cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_egress_secret.toml --scan-public-egress-secrets
       - name: Run 10,000-case paired noninterference soundness fuzzer with @if_eq and secret probes
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000

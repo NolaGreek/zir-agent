@@ -614,7 +614,9 @@ fn proof_luhn_digits_bounded_soundness() {
             assert!(all_digits);
             assert!(r < 10);
         }
-        None => assert!(!all_digits),
+        None => {
+            assert!(!all_digits);
+        }
     }
     // Length <= 8 is strictly below the 13-digit Luhn candidate minimum.
     assert!(!is_luhn_candidate_digits(&raw[..len]));

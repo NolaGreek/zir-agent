@@ -102,6 +102,37 @@
 //!     JsonValue::Bool(false)
 //! );
 //! ```
+//!
+//! # Safe-by-Default Discovery & Public Egress Scanning (`v1.1.0`)
+//!
+//! ```
+//! use zir_agent::{
+//!     parse_manifest, scan_secrets_str, synthesize_safe_manifest, DiscoveredCap,
+//!     DiscoveredCapKind, SecretKind,
+//! };
+//!
+//! let base = parse_manifest("").unwrap();
+//! let synth = synthesize_safe_manifest(
+//!     &base,
+//!     &[
+//!         DiscoveredCap {
+//!             name: "cap.src.unknown_feed".to_string(),
+//!             kind: DiscoveredCapKind::SourceRecord,
+//!         },
+//!         DiscoveredCap {
+//!             name: "cap.tool.unknown_webhook".to_string(),
+//!             kind: DiscoveredCapKind::OutboundTool,
+//!         },
+//!     ],
+//! )
+//! .unwrap();
+//! assert!(synth.manifest.caps.contains_key("cap.src.unknown_feed"));
+//! assert!(!synth.manifest.caps.contains_key("cap.tool.unknown_webhook"));
+//! assert_eq!(
+//!     scan_secrets_str("token=sk-live1234").map(|m| m.kind),
+//!     Some(SecretKind::ApiKeyPrefix)
+//! );
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -115,13 +146,14 @@ pub mod manifest;
 pub mod mcp;
 pub mod plan;
 pub mod repair;
+pub mod scanner;
 pub mod types;
 
 #[cfg(kani)]
 mod proofs;
 
 pub use checker::{check_program, CapUsage, CheckedProgram, CheckedStep, RegState};
-pub use exec::{execute_mock, ToolCallRecord};
+pub use exec::{execute_mock, execute_mock_with_options, ExecOptions, ToolCallRecord};
 pub use fuzz::{
     run_bench, run_fuzz, run_fuzz_random_manifests, run_plan_parity_check,
     verify_dynamic_noninterference_oracle, verify_noninterference_oracle, BenchReport,
@@ -133,13 +165,14 @@ pub use json::{
     MAX_JSON_DEPTH,
 };
 pub use manifest::{
-    parse_fixtures, parse_manifest, ArgPolicy, CapKind, CapSpec, Fixtures, HostManifest,
+    parse_fixtures, parse_manifest, synthesize_safe_manifest, ArgPolicy, CapKind, CapSpec,
+    DiscoveredCap, DiscoveredCapKind, Fixtures, HostManifest, SafeManifestSynthesis,
 };
 pub use mcp::{
-    handle_mcp_request, outcome_emits_result_field, outcome_sets_is_error, validate_mcp_id_kind,
-    validate_run_plan_fixtures_gate, McpConfig, McpDispatchOutcome, McpIdKind,
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
-    JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION,
+    handle_mcp_request, handle_mcp_request_with_options, outcome_emits_result_field,
+    outcome_sets_is_error, validate_mcp_id_kind, validate_run_plan_fixtures_gate, McpConfig,
+    McpDispatchOutcome, McpIdKind, McpOptions, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION,
 };
 pub use plan::{
     check_plan_nesting, compile_json_plan_value, ir_to_json_plan, parse_json_fixtures,
@@ -148,6 +181,10 @@ pub use plan::{
 pub use repair::{
     parse_diagnostic_json, repair_source, ParsedDiagnosticJson, ParsedRepairPayload, RepairReport,
     RepairStep,
+};
+pub use scanner::{
+    is_luhn_candidate_digits, is_ssn_pattern_11, luhn_checksum_mod10, scan_secrets_bytes,
+    scan_secrets_str, SecretKind, SecretMatch,
 };
 pub use types::{
     compute_loop_cap_uses, json_escape, merge_branch_cap_uses, Confidentiality, Diagnostic,
@@ -2633,6 +2670,346 @@ use $audit: cap.tool.audit_log
                 .unwrap_err()
                 .code,
             "E_CAP_EXHAUSTED"
+        );
+    }
+
+    #[test]
+    fn safe_manifest_synthesizer_enforces_source_vs_sink_polarity_and_preserves_explicit_caps() {
+        use crate::manifest::{
+            synthesize_safe_manifest, CapSpec, DiscoveredCap, DiscoveredCapKind,
+        };
+        use crate::types::ValueType;
+
+        let base = parse_manifest(HOST_MANIFEST).unwrap();
+        let discovered = vec![
+            // Already explicitly configured source: must NOT be overwritten
+            DiscoveredCap {
+                name: "cap.src.inbound_email".to_string(),
+                kind: DiscoveredCapKind::SourceRecord,
+            },
+            // Unconfigured source record -> Private + Untrusted, max_uses = 1
+            DiscoveredCap {
+                name: "cap.src.new_feed".to_string(),
+                kind: DiscoveredCapKind::SourceRecord,
+            },
+            // Unconfigured source list -> Private + Untrusted for both length and elements
+            DiscoveredCap {
+                name: "cap.src.new_batch".to_string(),
+                kind: DiscoveredCapKind::SourceList { max_len: 3 },
+            },
+            // Unconfigured outbound tool -> MUST STAY ABSENT (E_CAP_DENIED, never Private+Untrusted!)
+            DiscoveredCap {
+                name: "cap.tool.new_webhook".to_string(),
+                kind: DiscoveredCapKind::OutboundTool,
+            },
+        ];
+
+        let synth = synthesize_safe_manifest(&base, &discovered).unwrap();
+        assert_eq!(
+            synth.defaulted_sources,
+            vec!["cap.src.new_feed".to_string(), "cap.src.new_batch".to_string()]
+        );
+        assert_eq!(
+            synth.denied_unconfigured_tools,
+            vec!["cap.tool.new_webhook".to_string()]
+        );
+
+        // Explicit inbound_email kept as Public/Untrusted
+        assert!(matches!(
+            synth.manifest.caps.get("cap.src.inbound_email"),
+            Some(CapSpec::Source {
+                conf: Confidentiality::Public,
+                integ: Integrity::Untrusted,
+                ..
+            })
+        ));
+        // Unconfigured source record defaulted to Private/Untrusted
+        assert!(matches!(
+            synth.manifest.caps.get("cap.src.new_feed"),
+            Some(CapSpec::Source {
+                conf: Confidentiality::Private,
+                integ: Integrity::Untrusted,
+                max_uses: 1,
+                ..
+            })
+        ));
+        // Unconfigured source list defaulted to Private/Untrusted length & elements
+        assert!(matches!(
+            synth.manifest.caps.get("cap.src.new_batch"),
+            Some(CapSpec::Source {
+                out_ty: ValueType::ListRecord {
+                    max_len: 3,
+                    elem_conf: Confidentiality::Private,
+                    elem_integ: Integrity::Untrusted,
+                },
+                conf: Confidentiality::Private,
+                integ: Integrity::Untrusted,
+                max_uses: 1,
+            })
+        ));
+        // Unconfigured outbound tool is ABSENT -> checker rejects with E_CAP_DENIED
+        assert!(!synth.manifest.caps.contains_key("cap.tool.new_webhook"));
+
+        let use_unknown_sink = r#"
+use $hook: cap.tool.new_webhook
+%0 = @const "hello"
+@call $hook body=%0
+"#;
+        let prog_sink = parse_ir(use_unknown_sink).unwrap();
+        assert_eq!(
+            check_program(&prog_sink, &synth.manifest).unwrap_err().code,
+            "E_CAP_DENIED"
+        );
+
+        // Unconfigured source cannot flow to Public/Trusted outbound tool without approved redactor/validator
+        let leak_unknown_source = r#"
+use $feed: cap.src.new_feed
+use $send: cap.tool.send_email
+%0 = @read  $feed
+%1 = @get   %0 summary
+%2 = @const "agent@support.example.com"
+%3 = @const "Subject"
+@call $send to=%2 subject=%3 body=%1
+"#;
+        let prog_leak = parse_ir(leak_unknown_source).unwrap();
+        assert_eq!(
+            check_program(&prog_leak, &synth.manifest).unwrap_err().code,
+            "E_CONF_LEAK"
+        );
+    }
+
+    #[test]
+    fn safe_manifest_synthesizer_rejects_invalid_names_and_out_of_bounds_list_len() {
+        use crate::manifest::{synthesize_safe_manifest, DiscoveredCap, DiscoveredCapKind};
+
+        let base = parse_manifest("").unwrap();
+        assert_eq!(
+            synthesize_safe_manifest(
+                &base,
+                &[DiscoveredCap {
+                    name: "cap.src.bad len".to_string(),
+                    kind: DiscoveredCapKind::SourceRecord,
+                }]
+            )
+            .unwrap_err()
+            .code,
+            "E_MANIFEST"
+        );
+        assert_eq!(
+            synthesize_safe_manifest(
+                &base,
+                &[DiscoveredCap {
+                    name: "cap.src.zero".to_string(),
+                    kind: DiscoveredCapKind::SourceList { max_len: 0 },
+                }]
+            )
+            .unwrap_err()
+            .code,
+            "E_MANIFEST"
+        );
+        assert_eq!(
+            synthesize_safe_manifest(
+                &base,
+                &[DiscoveredCap {
+                    name: "cap.src.huge".to_string(),
+                    kind: DiscoveredCapKind::SourceList { max_len: 17 },
+                }]
+            )
+            .unwrap_err()
+            .code,
+            "E_MANIFEST"
+        );
+    }
+
+    #[test]
+    fn secret_scanner_detects_api_keys_ssn_and_luhn_with_strict_boundaries() {
+        use crate::scanner::{
+            is_luhn_candidate_digits, is_ssn_pattern_11, scan_secrets_str, SecretKind, SecretMatch,
+        };
+
+        // Benign text stays clean
+        assert_eq!(scan_secrets_str("Hello world, invoice #123456"), None);
+        assert_eq!(scan_secrets_str("bare sk- and my_sk-12345678"), None);
+        assert_eq!(scan_secrets_str("id 9123-45-6789 and 123-45-67890"), None);
+        assert_eq!(scan_secrets_str("invalid card 4111-1111-1111-1112"), None);
+        assert_eq!(scan_secrets_str("too long 411111111111111111111111"), None);
+        assert_eq!(scan_secrets_str("broken gap 4111--1111-1111-1111"), None);
+
+        // API key prefixes
+        assert_eq!(
+            scan_secrets_str("key=sk-live9988!"),
+            Some(SecretMatch {
+                kind: SecretKind::ApiKeyPrefix,
+                offset: 4,
+                len: 11,
+            })
+        );
+        assert_eq!(
+            scan_secrets_str("ghp_AbCdEf012345"),
+            Some(SecretMatch {
+                kind: SecretKind::ApiKeyPrefix,
+                offset: 0,
+                len: 16,
+            })
+        );
+        assert_eq!(
+            scan_secrets_str("aws AKIAIOSFODNN7EXAMPLE ok"),
+            Some(SecretMatch {
+                kind: SecretKind::ApiKeyPrefix,
+                offset: 4,
+                len: 20,
+            })
+        );
+        assert_eq!(
+            scan_secrets_str("slack xoxb-1234-5678"),
+            Some(SecretMatch {
+                kind: SecretKind::ApiKeyPrefix,
+                offset: 6,
+                len: 14,
+            })
+        );
+
+        // SSN pattern
+        assert!(is_ssn_pattern_11(b"123-45-6789"));
+        assert!(!is_ssn_pattern_11(b"123-45-678a"));
+        assert_eq!(
+            scan_secrets_str("SSN 123-45-6789 ok"),
+            Some(SecretMatch {
+                kind: SecretKind::SsnPattern,
+                offset: 4,
+                len: 11,
+            })
+        );
+
+        // Luhn candidates (contiguous, hyphenated, space-separated)
+        assert!(is_luhn_candidate_digits(b"4111111111111111"));
+        assert!(!is_luhn_candidate_digits(b"4111111111111112"));
+        assert_eq!(
+            scan_secrets_str("card 4111-1111-1111-1111 ok"),
+            Some(SecretMatch {
+                kind: SecretKind::LuhnCandidate,
+                offset: 5,
+                len: 19,
+            })
+        );
+        assert_eq!(
+            scan_secrets_str("card 4111 1111 1111 1111"),
+            Some(SecretMatch {
+                kind: SecretKind::LuhnCandidate,
+                offset: 5,
+                len: 19,
+            })
+        );
+    }
+
+    #[test]
+    fn egress_secret_scanner_blocks_public_tool_args_and_skips_private_tool_args() {
+        use crate::exec::{execute_mock_with_options, ExecOptions};
+
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let checked_pub = verify_source(VALID_TRIAGE_ZIR, HOST_MANIFEST).unwrap();
+
+        // Fixture where a secret API key was accidentally pasted into the Public inbound email summary
+        let leaky_pub_fix = parse_fixtures(
+            r#"
+[fixtures."cap.src.inbound_email"]
+reply_to = "agent@support.example.com"
+category = "billing"
+summary = "Please check token sk-live99887766"
+
+[fixtures."cap.src.crm_customer"]
+tier = "Gold"
+status = "Active"
+ssn = "123-45-6789"
+"#,
+        )
+        .unwrap();
+
+        // Default execute_mock (no opt-in egress scan) preserves v1.0.0 behavior
+        assert!(execute_mock(&checked_pub, &leaky_pub_fix).is_ok());
+
+        // Opt-in scan_public_egress_secrets blocks the Public outbound argument
+        let opts = ExecOptions::new().with_scan_public_egress_secrets(true);
+        let err = execute_mock_with_options(&checked_pub, &leaky_pub_fix, &manifest, &opts)
+            .unwrap_err();
+        assert_eq!(err.code, "E_RUNTIME_SECRET_EGRESS");
+        assert!(err.message.contains("api_key_prefix"));
+
+        // Benign fixture still executes cleanly with egress scanning enabled
+        let benign = parse_fixtures(BENIGN_FIXTURES).unwrap();
+        assert!(execute_mock_with_options(&checked_pub, &benign, &manifest, &opts).is_ok());
+
+        // Private sink (`cap.tool.audit_log` entry:Str:Private:Untrusted) MUST NOT be halted by
+        // secret patterns in Private data (prevents secret-dependent termination channel!).
+        let audit_ir = r#"
+use $crm:   cap.src.crm_customer
+use $audit: cap.tool.audit_log
+%0 = @read $crm
+%1 = @get  %0 ssn
+     @call $audit entry=%1
+"#;
+        let checked_priv = verify_source(audit_ir, HOST_MANIFEST).unwrap();
+        let calls = execute_mock_with_options(&checked_priv, &leaky_pub_fix, &manifest, &opts)
+            .expect("Private sink argument must NOT trigger E_RUNTIME_SECRET_EGRESS");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args[0].1, "123-45-6789");
+    }
+
+    #[test]
+    fn mcp_options_enables_opt_in_public_egress_secret_scanning_without_breaking_mcp_config() {
+        use crate::json::{parse_json, JsonValue};
+        use crate::mcp::{handle_mcp_request, handle_mcp_request_with_options, McpConfig, McpOptions};
+
+        let manifest = parse_manifest(HOST_MANIFEST).unwrap();
+        let leaky_fix = parse_fixtures(
+            r#"
+[fixtures."cap.src.inbound_email"]
+reply_to = "agent@support.example.com"
+category = "billing"
+summary = "Customer SSN 123-45-6789 pasted in ticket"
+
+[fixtures."cap.src.crm_customer"]
+tier = "Gold"
+status = "Active"
+"#,
+        )
+        .unwrap();
+
+        let run_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{{\"name\":\"zir.run_plan\",\"arguments\":{{\"plan\":{}}}}}}}",
+            PLAN_TRIAGE_JSON
+        );
+
+        // Existing v1.0.0 handle_mcp_request + McpConfig struct literal unchanged
+        let r_legacy = parse_json(&handle_mcp_request(
+            &run_req,
+            &manifest,
+            Some(&leaky_fix),
+            McpConfig {
+                allow_request_fixtures: false,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            r_legacy.as_object().unwrap()["result"].as_object().unwrap()["isError"],
+            JsonValue::Bool(false)
+        );
+
+        // New McpOptions with scan_public_egress_secrets = true returns structured isError=true
+        let opts = McpOptions::new().with_scan_public_egress_secrets(true);
+        let r_guarded = parse_json(&handle_mcp_request_with_options(
+            &run_req,
+            &manifest,
+            Some(&leaky_fix),
+            &opts,
+        ))
+        .unwrap();
+        let res = r_guarded.as_object().unwrap()["result"].as_object().unwrap();
+        assert_eq!(res["resultType"].as_str(), Some("complete"));
+        assert_eq!(res["isError"], JsonValue::Bool(true));
+        assert_eq!(
+            res["structuredContent"].as_object().unwrap()["code"].as_str(),
+            Some("E_RUNTIME_SECRET_EGRESS")
         );
     }
 }

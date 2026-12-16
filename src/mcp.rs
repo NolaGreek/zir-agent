@@ -1,5 +1,5 @@
 use crate::checker::{check_program, CheckedProgram};
-use crate::exec::{execute_mock, ToolCallRecord};
+use crate::exec::{execute_mock_with_options, ExecOptions, ToolCallRecord};
 use crate::json::{parse_json, JsonNumber, JsonValue};
 use crate::manifest::{Fixtures, HostManifest};
 use crate::plan::{compile_json_plan_value, parse_json_fixtures_value};
@@ -17,6 +17,43 @@ pub struct McpConfig {
     /// Default-deny (`false`): inline `"fixtures"` in `zir.run_plan` requests are rejected
     /// with `-32602` unless explicitly enabled by the host (`--allow-request-fixtures`).
     pub allow_request_fixtures: bool,
+}
+
+/// SemVer-safe extensible configuration for `handle_mcp_request_with_options`.
+/// Leaves `McpConfig` and `handle_mcp_request` frozen for `1.x` backwards compatibility.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct McpOptions {
+    /// Default-deny (`false`): inline `"fixtures"` in `zir.run_plan` requests are rejected
+    /// with `-32602` unless explicitly enabled by the host (`--allow-request-fixtures`).
+    pub allow_request_fixtures: bool,
+    /// Opt-in defense-in-depth egress scanner on `Public` tool arguments only during `zir.run_plan`.
+    pub scan_public_egress_secrets: bool,
+}
+
+impl McpOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_allow_request_fixtures(mut self, enabled: bool) -> Self {
+        self.allow_request_fixtures = enabled;
+        self
+    }
+
+    pub fn with_scan_public_egress_secrets(mut self, enabled: bool) -> Self {
+        self.scan_public_egress_secrets = enabled;
+        self
+    }
+}
+
+impl From<McpConfig> for McpOptions {
+    fn from(cfg: McpConfig) -> Self {
+        Self {
+            allow_request_fixtures: cfg.allow_request_fixtures,
+            scan_public_egress_secrets: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +260,19 @@ pub fn handle_mcp_request(
     manifest: &HostManifest,
     default_fixtures: Option<&Fixtures>,
     config: McpConfig,
+) -> String {
+    let options = McpOptions::from(config);
+    handle_mcp_request_with_options(raw_json, manifest, default_fixtures, &options)
+}
+
+/// Additive stateless MCP `2026-07-28` JSON-RPC 2.0 policy gate accepting extensible `McpOptions`.
+/// Preserves all `handle_mcp_request` protocol and security invariants while supporting opt-in
+/// `Public`-argument egress secret scanning during `zir.run_plan`.
+pub fn handle_mcp_request_with_options(
+    raw_json: &str,
+    manifest: &HostManifest,
+    default_fixtures: Option<&Fixtures>,
+    options: &McpOptions,
 ) -> String {
     let root = match parse_json(raw_json) {
         Ok(v) => v,
@@ -437,7 +487,7 @@ pub fn handle_mcp_request(
                     let req_fixtures_val = args_map.get("fixtures");
                     let use_req_fixtures = match validate_run_plan_fixtures_gate(
                         req_fixtures_val.is_some(),
-                        config.allow_request_fixtures,
+                        options.allow_request_fixtures,
                         default_fixtures.is_some(),
                     ) {
                         Ok(flag) => flag,
@@ -477,7 +527,9 @@ pub fn handle_mcp_request(
                         .or(default_fixtures)
                         .expect("fixture gate guarantees active fixtures");
 
-                    match execute_mock(&checked, active_fixtures) {
+                    let exec_opts = ExecOptions::new()
+                        .with_scan_public_egress_secrets(options.scan_public_egress_secrets);
+                    match execute_mock_with_options(&checked, active_fixtures, manifest, &exec_opts) {
                         Ok(calls) => {
                             let body = render_transcript_json(&calls);
                             mcp_tool_result(&id_json, &body, false)

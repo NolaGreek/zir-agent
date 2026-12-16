@@ -637,3 +637,115 @@ pub fn parse_fixtures(src: &str) -> Result<Fixtures, Diagnostic> {
 
     Ok(Fixtures { records, lists })
 }
+
+
+/// Classification of an unconfigured capability discovered from an outer host or MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveredCapKind {
+    /// Read-only `Record` source; safe default is `Private` + `Untrusted` (`max_uses = 1`).
+    SourceRecord,
+    /// Read-only fixed-capacity `List<Record>` source; safe default is `Private` + `Untrusted`
+    /// for both container length and elements (`max_uses = 1`, `1 <= max_len <= MAX_LIST_LEN`).
+    SourceList { max_len: usize },
+    /// Side-effecting outbound tool/sink; safe default is OMITTED from the manifest so
+    /// default-deny `E_CAP_DENIED` fires until the host explicitly grants an allow-policy.
+    OutboundTool,
+}
+
+/// Descriptor for a discovered capability passed to `synthesize_safe_manifest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredCap {
+    pub name: String,
+    pub kind: DiscoveredCapKind,
+}
+
+/// Result of synthesizing a safe-by-default `HostManifest` from explicit host rules plus
+/// newly discovered unconfigured capabilities.
+#[derive(Debug, Clone)]
+pub struct SafeManifestSynthesis {
+    pub manifest: HostManifest,
+    pub defaulted_sources: Vec<String>,
+    pub denied_unconfigured_tools: Vec<String>,
+}
+
+/// Synthesizes a safe-by-default `HostManifest` respecting 2-axis lattice polarity:
+/// - Explicitly configured capabilities in `base` are preserved verbatim.
+/// - Unconfigured discovered sources (`SourceRecord`, `SourceList`) receive the most
+///   restrictive source labels (`Confidentiality::Private`, `Integrity::Untrusted`, `max_uses = 1`).
+/// - Unconfigured discovered outbound tools (`OutboundTool`) are **never** inserted into the
+///   manifest (labeling an unknown sink `Private + Untrusted` would make it *more* permissive),
+///   so any attempt to bind them fails closed with `E_CAP_DENIED`.
+pub fn synthesize_safe_manifest(
+    base: &HostManifest,
+    discovered: &[DiscoveredCap],
+) -> Result<SafeManifestSynthesis, Diagnostic> {
+    let mut caps = base.caps.clone();
+    let mut defaulted_sources = Vec::new();
+    let mut denied_unconfigured_tools = Vec::new();
+
+    for cap in discovered {
+        if cap.name.is_empty() || cap.name.contains(char::is_whitespace) {
+            return Err(Diagnostic::new(
+                "E_MANIFEST",
+                0,
+                format!("invalid discovered capability name '{}'", cap.name),
+            ));
+        }
+        if caps.contains_key(&cap.name) {
+            continue;
+        }
+        match cap.kind {
+            DiscoveredCapKind::SourceRecord => {
+                caps.insert(
+                    cap.name.clone(),
+                    CapSpec::Source {
+                        out_ty: ValueType::Record {
+                            allowed_fields: None,
+                        },
+                        conf: Confidentiality::Private,
+                        integ: Integrity::Untrusted,
+                        max_uses: 1,
+                    },
+                );
+                defaulted_sources.push(cap.name.clone());
+            }
+            DiscoveredCapKind::SourceList { max_len } => {
+                if max_len == 0 || max_len > MAX_LIST_LEN {
+                    return Err(Diagnostic::new(
+                        "E_MANIFEST",
+                        0,
+                        format!(
+                            "discovered SourceList '{}' has invalid max_len={} (allowed: 1..={})",
+                            cap.name, max_len, MAX_LIST_LEN
+                        ),
+                    ));
+                }
+                caps.insert(
+                    cap.name.clone(),
+                    CapSpec::Source {
+                        out_ty: ValueType::ListRecord {
+                            max_len,
+                            elem_conf: Confidentiality::Private,
+                            elem_integ: Integrity::Untrusted,
+                        },
+                        conf: Confidentiality::Private,
+                        integ: Integrity::Untrusted,
+                        max_uses: 1,
+                    },
+                );
+                defaulted_sources.push(cap.name.clone());
+            }
+            DiscoveredCapKind::OutboundTool => {
+                if !denied_unconfigured_tools.iter().any(|n| n == &cap.name) {
+                    denied_unconfigured_tools.push(cap.name.clone());
+                }
+            }
+        }
+    }
+
+    Ok(SafeManifestSynthesis {
+        manifest: HostManifest { caps },
+        defaulted_sources,
+        denied_unconfigured_tools,
+    })
+}

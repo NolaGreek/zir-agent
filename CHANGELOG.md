@@ -3,6 +3,16 @@
 All notable changes to `zir-agent` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `v1.0.0`.
 
+## [1.1.0] - 2026-12-16
+
+Strictly additive minor release preserving all frozen `v1.0.0` APIs, schemas, fuzzers, and 18 prior Kani proofs.
+
+### Added
+- **Safe-by-default manifest synthesizer (`synthesize_safe_manifest`, `DiscoveredCap`, `DiscoveredCapKind`, `SafeManifestSynthesis` in `src/manifest.rs`):** Respects 2-axis lattice polarity — explicitly configured host capabilities are preserved verbatim, unconfigured discovered sources default to `Private` + `Untrusted` (`max_uses = 1`), and unconfigured outbound tools stay omitted so default-deny `E_CAP_DENIED` fires without touching `checker.rs`.
+- **Narrow zero-allocation secret scanner (`src/scanner.rs`):** Exports `scan_secrets_bytes`, `scan_secrets_str`, `is_ssn_pattern_11`, `luhn_checksum_mod10`, `is_luhn_candidate_digits`, `SecretKind`, and `SecretMatch` covering high-signal API-key prefixes (`sk-`, `ghp_`, `AKIA`, `xoxb-`), boundary-checked `DDD-DD-DDDD` SSN patterns, and boundary-checked 13..=19 digit `LuhnCandidate` heuristics. Never lowers `Private -> Public`.
+- **SemVer-safe opt-in `Public`-argument egress guard:** Adds `#[non_exhaustive] ExecOptions` + `execute_mock_with_options`, `#[non_exhaustive] McpOptions` + `handle_mcp_request_with_options`, and CLI `--scan-public-egress-secrets` on `run` and `mcp-stdio` (leaving `McpConfig`, `handle_mcp_request`, `execute_mock`, and `CheckedProgram` unchanged). Strictly scans only `Public` outbound tool arguments (`E_RUNTIME_SECRET_EGRESS`), skipping `Private` arguments to avoid secret-dependent termination channels.
+- **3 new decomposed Kani `0.68.0` symbolic proofs (21 harnesses total):** `proof_is_ssn_pattern_11_soundness`, `proof_luhn_digits_bounded_soundness`, and `proof_scan_secrets_bytes_bounded_panic_free`.
+
 ## [1.0.0] - 2026-12-14
 
 Stability freeze release locking external contracts with zero changes to the verified IFC checker, executor, IR, JSON parser, MCP gate, repair engine, types, or Kani proof harnesses.

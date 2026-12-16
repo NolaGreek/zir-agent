@@ -1,7 +1,7 @@
-use crate::exec::execute_mock;
+use crate::exec::{execute_mock, execute_mock_with_options, ExecOptions};
 use crate::fuzz::{run_bench, run_fuzz, run_fuzz_random_manifests};
 use crate::manifest::{parse_fixtures, parse_manifest};
-use crate::mcp::{handle_mcp_request, McpConfig};
+use crate::mcp::{handle_mcp_request_with_options, McpOptions};
 use crate::plan::{parse_json_fixtures, verify_json_plan};
 use crate::repair::repair_source;
 use crate::types::{json_escape, Diagnostic};
@@ -26,6 +26,7 @@ struct CliArgs {
     fixtures_path: Option<String>,
     json_fixtures_path: Option<String>,
     allow_request_fixtures: bool,
+    scan_public_egress_secrets: bool,
     out_path: Option<String>,
     seed: u64,
     cases: usize,
@@ -38,12 +39,12 @@ fn usage() {
     eprintln!("Usage:");
     eprintln!("  zir-agent check (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> [--format text|json]");
     eprintln!("  zir-agent inspect (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> [--format text|json]");
-    eprintln!("  zir-agent run (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> (--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>) [--format text|json]");
+    eprintln!("  zir-agent run (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> (--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>) [--scan-public-egress-secrets] [--format text|json]");
     eprintln!("  zir-agent repair <pipeline.zir> --manifest <host.toml> [--max-steps <n>] [--out <repaired.zir>] [--format text|json]");
     eprintln!("  zir-agent fuzz --manifest <host.toml> [--seed <u64>] [--cases <n>] [--format text|json]");
     eprintln!("  zir-agent fuzz --random-manifests [--seed <u64>] [--cases <n>] [--format text|json]");
     eprintln!("  zir-agent bench <pipeline.zir> --manifest <host.toml> [--fixtures <fixtures.toml>] [--iterations <n>] [--format text|json]");
-    eprintln!("  zir-agent mcp-stdio --manifest <host.toml> [--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>] [--allow-request-fixtures]");
+    eprintln!("  zir-agent mcp-stdio --manifest <host.toml> [--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>] [--allow-request-fixtures] [--scan-public-egress-secrets]");
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
@@ -65,6 +66,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut fixtures_path: Option<String> = None;
     let mut json_fixtures_path: Option<String> = None;
     let mut allow_request_fixtures = false;
+    let mut scan_public_egress_secrets = false;
     let mut out_path: Option<String> = None;
     let mut seed: u64 = 42;
     let mut cases: usize = 10_000;
@@ -95,6 +97,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             random_manifests = true;
         } else if a == "--allow-request-fixtures" {
             allow_request_fixtures = true;
+        } else if a == "--scan-public-egress-secrets" {
+            scan_public_egress_secrets = true;
         } else if a == "--fixtures" {
             i += 1;
             if i >= args.len() {
@@ -202,6 +206,9 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if allow_request_fixtures && cmd != "mcp-stdio" {
         return Err("--allow-request-fixtures is only valid with 'mcp-stdio'".to_string());
     }
+    if scan_public_egress_secrets && !matches!(cmd.as_str(), "run" | "mcp-stdio") {
+        return Err("--scan-public-egress-secrets is only valid with 'run' or 'mcp-stdio'".to_string());
+    }
     if fixtures_path.is_some() && json_fixtures_path.is_some() {
         return Err("cannot combine --fixtures and --json-fixtures".to_string());
     }
@@ -254,6 +261,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         fixtures_path,
         json_fixtures_path,
         allow_request_fixtures,
+        scan_public_egress_secrets,
         out_path,
         seed,
         cases,
@@ -420,9 +428,9 @@ pub fn run() {
             cli.json_fixtures_path.as_ref(),
             OutputFormat::Text,
         );
-        let config = McpConfig {
-            allow_request_fixtures: cli.allow_request_fixtures,
-        };
+        let options = McpOptions::new()
+            .with_allow_request_fixtures(cli.allow_request_fixtures)
+            .with_scan_public_egress_secrets(cli.scan_public_egress_secrets);
         let stdin = io::stdin();
         let stdout = io::stdout();
         let mut out = stdout.lock();
@@ -438,7 +446,7 @@ pub fn run() {
             if trimmed.is_empty() {
                 continue;
             }
-            let resp = handle_mcp_request(trimmed, &manifest, default_fixtures.as_ref(), config);
+            let resp = handle_mcp_request_with_options(trimmed, &manifest, default_fixtures.as_ref(), &options);
             if let Err(e) = writeln!(out, "{}", resp) {
                 eprintln!("error: failed writing stdout: {}", e);
                 process::exit(1);
@@ -651,9 +659,21 @@ pub fn run() {
             cli.format,
         )
         .expect("run subcommand requires fixtures");
-        let transcript = match execute_mock(&checked, &fixtures) {
-            Ok(t) => t,
-            Err(diag) => emit_error_and_exit(&diag, cli.format),
+        let transcript = if cli.scan_public_egress_secrets {
+            let manifest = match parse_manifest(&manifest_src) {
+                Ok(m) => m,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            };
+            let opts = ExecOptions::new().with_scan_public_egress_secrets(true);
+            match execute_mock_with_options(&checked, &fixtures, &manifest, &opts) {
+                Ok(t) => t,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            }
+        } else {
+            match execute_mock(&checked, &fixtures) {
+                Ok(t) => t,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            }
         };
         match cli.format {
             OutputFormat::Text => {

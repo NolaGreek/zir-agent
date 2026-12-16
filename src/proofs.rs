@@ -10,6 +10,10 @@ use crate::mcp::{
     JSONRPC_INVALID_REQUEST,
 };
 use crate::plan::check_plan_nesting;
+use crate::scanner::{
+    is_luhn_candidate_digits, is_ssn_pattern_11, luhn_checksum_mod10, scan_secrets_bytes,
+    SecretKind, SecretMatch,
+};
 use crate::types::{compute_loop_cap_uses, merge_branch_cap_uses, Confidentiality, Integrity, PcLabels, RedactorKind, MAX_LIST_LEN};
 
 fn any_conf() -> Confidentiality {
@@ -563,4 +567,122 @@ fn proof_plan_depth_and_loop_caps_soundness() {
 
     let expected_ok = control_depth <= MAX_CONTROL_DEPTH && loop_depth <= MAX_LOOP_DEPTH;
     assert_eq!(check_plan_nesting(control_depth, loop_depth).is_ok(), expected_ok);
+}
+
+/// EXHAUSTIVE PROOF 19 (fixed `[u8; 11]`): proves `is_ssn_pattern_11` is panic-free
+/// and returns `true` iff the 11-byte slice has exact ASCII format `DDD-DD-DDDD`.
+#[kani::proof]
+fn proof_is_ssn_pattern_11_soundness() {
+    let buf: [u8; 11] = kani::any();
+    let expected = buf[3] == b'-'
+        && buf[6] == b'-'
+        && buf[0].is_ascii_digit()
+        && buf[1].is_ascii_digit()
+        && buf[2].is_ascii_digit()
+        && buf[4].is_ascii_digit()
+        && buf[5].is_ascii_digit()
+        && buf[7].is_ascii_digit()
+        && buf[8].is_ascii_digit()
+        && buf[9].is_ascii_digit()
+        && buf[10].is_ascii_digit();
+    assert_eq!(is_ssn_pattern_11(&buf), expected);
+}
+
+/// EXHAUSTIVE / BOUNDED PROOF 20: proves `luhn_checksum_mod10` is panic-free on arbitrary
+/// raw bytes (`len <= 8`), rejects empty and non-digit inputs, satisfies the Luhn single-digit
+/// error-detection theorem on arbitrary 5-digit payloads + check digit, and proves
+/// `is_luhn_candidate_digits` enforces the `13..=19` length boundary.
+#[kani::proof]
+#[kani::unwind(18)]
+fn proof_luhn_digits_bounded_soundness() {
+    // 1. Arbitrary raw bytes (len <= 8): panic-free, rejects empty/non-digit, always < 10 on digits.
+    let raw: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 8);
+
+    let mut all_digits = len > 0;
+    let mut k = 0;
+    while k < len {
+        if !raw[k].is_ascii_digit() {
+            all_digits = false;
+        }
+        k += 1;
+    }
+
+    match luhn_checksum_mod10(&raw[..len]) {
+        Some(r) => {
+            assert!(all_digits);
+            assert!(r < 10);
+        }
+        None => assert!(!all_digits),
+    }
+    // Length <= 8 is strictly below the 13-digit Luhn candidate minimum.
+    assert!(!is_luhn_candidate_digits(&raw[..len]));
+
+    // 2. Single-digit error detection theorem over arbitrary 5-digit payload + check digit.
+    let d0: u8 = kani::any();
+    let d1: u8 = kani::any();
+    let d2: u8 = kani::any();
+    let d3: u8 = kani::any();
+    let d4: u8 = kani::any();
+    kani::assume(d0 < 10 && d1 < 10 && d2 < 10 && d3 < 10 && d4 < 10);
+
+    let mut card = [
+        b'0' + d0,
+        b'0' + d1,
+        b'0' + d2,
+        b'0' + d3,
+        b'0' + d4,
+        b'0',
+    ];
+    let rem0 = luhn_checksum_mod10(&card).expect("all ASCII digits");
+    let check = (10 - rem0) % 10;
+    card[5] = b'0' + check;
+    assert_eq!(luhn_checksum_mod10(&card), Some(0));
+
+    let pos: usize = kani::any();
+    let alt: u8 = kani::any();
+    kani::assume(pos < 6 && alt < 10);
+    kani::assume(b'0' + alt != card[pos]);
+    card[pos] = b'0' + alt;
+    assert_ne!(luhn_checksum_mod10(&card), Some(0));
+
+    // 3. Length bounds (12 rejected, 16 valid accepted, 16 invalid rejected, 20 rejected).
+    assert!(!is_luhn_candidate_digits(b"411111111111"));
+    assert!(is_luhn_candidate_digits(b"4111111111111111"));
+    assert!(!is_luhn_candidate_digits(b"4111111111111112"));
+    assert!(!is_luhn_candidate_digits(b"41111111111111110000"));
+}
+
+/// BOUNDED PROOF 21 (arbitrary raw bytes `0x00..=0xFF`, `len <= 8`): zero-allocation proof
+/// that `scan_secrets_bytes` never panics, overflows, or returns out-of-bounds spans, and
+/// detects high-signal API-key prefixes within the bounded window.
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_scan_secrets_bytes_bounded_panic_free() {
+    let buf: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 8);
+
+    if let Some(m) = scan_secrets_bytes(&buf[..len]) {
+        assert!(m.len > 0);
+        assert!(m.offset + m.len <= len);
+    }
+
+    assert_eq!(
+        scan_secrets_bytes(b"sk-Ab12"),
+        Some(SecretMatch {
+            kind: SecretKind::ApiKeyPrefix,
+            offset: 0,
+            len: 7,
+        })
+    );
+    assert_eq!(
+        scan_secrets_bytes(b"ghp_99zz"),
+        Some(SecretMatch {
+            kind: SecretKind::ApiKeyPrefix,
+            offset: 0,
+            len: 8,
+        })
+    );
 }

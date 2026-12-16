@@ -1,8 +1,10 @@
 use crate::checker::CheckedProgram;
 use crate::ir::{Instruction, Op};
-use crate::manifest::Fixtures;
+use crate::manifest::{CapSpec, Fixtures, HostManifest};
+use crate::scanner::scan_secrets_bytes;
 use crate::types::{
-    parse_domain_allowlist_policy, parse_enum_policy, parse_keep_fields_policy, Diagnostic,
+    parse_domain_allowlist_policy, parse_enum_policy, parse_keep_fields_policy, Confidentiality,
+    Diagnostic,
 };
 use std::collections::BTreeMap;
 
@@ -253,6 +255,7 @@ fn execute_block(
     cap_map: &BTreeMap<String, String>,
     list_max_lens: &BTreeMap<String, usize>,
     fixtures: &Fixtures,
+    public_egress_guard: Option<&HostManifest>,
     env: &mut BTreeMap<String, RuntimeVal>,
     transcript: &mut Vec<ToolCallRecord>,
 ) -> Result<(), Diagnostic> {
@@ -420,6 +423,31 @@ fn execute_block(
                     };
                     resolved_args.push((k.clone(), v));
                 }
+                if let Some(host_manifest) = public_egress_guard {
+                    if let Some(CapSpec::Tool {
+                        args: arg_policies, ..
+                    }) = host_manifest.caps.get(&tool_name)
+                    {
+                        for (arg_name, arg_val) in &resolved_args {
+                            // Strictly scan ONLY `Public` outbound arguments so private data
+                            // cannot trigger a secret-dependent termination channel.
+                            if let Some(pol) = arg_policies.get(arg_name) {
+                                if pol.max_conf == Confidentiality::Public {
+                                    if let Some(hit) = scan_secrets_bytes(arg_val.as_bytes()) {
+                                        return Err(Diagnostic::new(
+                                            "E_RUNTIME_SECRET_EGRESS",
+                                            line,
+                                            format!(
+                                                "public egress argument '{}' of tool '{}' matched {} secret pattern (offset {}, len {})",
+                                                arg_name, tool_name, hit.kind, hit.offset, hit.len
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 transcript.push(ToolCallRecord {
                     cap_id: cap_id.clone(),
                     tool_name,
@@ -445,7 +473,7 @@ fn execute_block(
                     lhs_s == rhs_s
                 };
                 let chosen = if cond { then_body } else { else_body };
-                execute_block(chosen, cap_map, list_max_lens, fixtures, env, transcript)?;
+                execute_block(chosen, cap_map, list_max_lens, fixtures, public_egress_guard, env, transcript)?;
             }
             Op::ForEach {
                 item_reg,
@@ -461,12 +489,33 @@ fn execute_block(
                 for item in items {
                     let mut loop_env = env.clone();
                     loop_env.insert(item_reg.clone(), RuntimeVal::Record(item));
-                    execute_block(body, cap_map, list_max_lens, fixtures, &mut loop_env, transcript)?;
+                    execute_block(body, cap_map, list_max_lens, fixtures, public_egress_guard, &mut loop_env, transcript)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+/// SemVer-safe extensible execution options for `execute_mock_with_options`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExecOptions {
+    /// Opt-in defense-in-depth egress scanner on `Public` outbound tool arguments only.
+    /// Skips `Private` arguments (avoiding termination side channels on private data) and
+    /// never declassifies `Private -> Public`.
+    pub scan_public_egress_secrets: bool,
+}
+
+impl ExecOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_scan_public_egress_secrets(mut self, enabled: bool) -> Self {
+        self.scan_public_egress_secrets = enabled;
+        self
+    }
 }
 
 /// Deterministic offline mocked executor. Only accepts a statically verified `CheckedProgram`.
@@ -481,6 +530,34 @@ pub fn execute_mock(
         &checked.cap_map,
         &checked.list_max_lens,
         fixtures,
+        None,
+        &mut env,
+        &mut transcript,
+    )?;
+    Ok(transcript)
+}
+
+/// Additive offline mocked executor accepting extensible `ExecOptions` (e.g. opt-in
+/// `Public`-argument egress secret scanning) without changing `execute_mock` or `CheckedProgram`.
+pub fn execute_mock_with_options(
+    checked: &CheckedProgram,
+    fixtures: &Fixtures,
+    manifest: &HostManifest,
+    options: &ExecOptions,
+) -> Result<Vec<ToolCallRecord>, Diagnostic> {
+    let mut env: BTreeMap<String, RuntimeVal> = BTreeMap::new();
+    let mut transcript: Vec<ToolCallRecord> = Vec::new();
+    let guard = if options.scan_public_egress_secrets {
+        Some(manifest)
+    } else {
+        None
+    };
+    execute_block(
+        &checked.instructions,
+        &checked.cap_map,
+        &checked.list_max_lens,
+        fixtures,
+        guard,
         &mut env,
         &mut transcript,
     )?;

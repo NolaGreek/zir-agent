@@ -3,11 +3,11 @@
 [![CI](https://github.com/NolaGreek/zir-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NolaGreek/zir-agent/actions/workflows/ci.yml)
 [![Kani Symbolic Proofs](https://github.com/NolaGreek/zir-agent/actions/workflows/kani.yml/badge.svg?branch=main)](https://github.com/NolaGreek/zir-agent/actions/workflows/kani.yml)
 
-Zero-dependency Rust **library (`zir_agent`), CLI (`zir-agent`), strict JSON tool-plan compiler (`zir-plan/v1`), and stateless MCP `2026-07-28` JSON-RPC 2.0 policy gate** for 2-axis Information-Flow Control (IFC) verification with structured `@if_eq / @else / @end`, fixed-capacity `List<Record>` and bounded `@for_each` iteration, program-counter (`pc`) taint, strict RFC 8259 / I-JSON parsing, deterministic self-repair, randomized differential fuzzing, and 18 Kani `0.68.0` symbolic proofs.
+Zero-dependency Rust **library (`zir_agent`), CLI (`zir-agent`), strict JSON tool-plan compiler (`zir-plan/v1`), and stateless MCP `2026-07-28` JSON-RPC 2.0 policy gate** for 2-axis Information-Flow Control (IFC) verification with structured `@if_eq / @else / @end`, fixed-capacity `List<Record>` and bounded `@for_each` iteration, program-counter (`pc`) taint, strict RFC 8259 / I-JSON parsing, deterministic self-repair, randomized differential fuzzing, and 21 Kani `0.68.0` symbolic proofs.
 
 Built as an isolated sibling repository to [`pipeseal` v0.1.2](https://github.com/NolaGreek/pipeseal) and [`pipeseal-zir` v0.2.0](https://github.com/NolaGreek/pipeseal-zir), applying default-deny capability security and deterministic taint tracking to the prompt-injection "lethal trifecta" (untrusted input + private data + external tool calls).
 
-## Security Model & Verification Layers (v1.0.0)
+## Security Model & Verification Layers (v1.1.0)
 
 * **Single-Source-of-Truth JSON Tool-Plan Interface (`src/plan.rs`, `schemas/zir-plan-v1.schema.json`):**
   * Parses `schema_version: "zir-plan/v1"` plans exclusively via the strict RFC 8259 / I-JSON parser (`src/json.rs`) and compiles them straight into `ir::Program` so `checker::check_program` and `exec::execute_mock` remain the sole IFC core (zero duplicated policy logic).
@@ -17,15 +17,19 @@ Built as an isolated sibling repository to [`pipeseal` v0.1.2](https://github.co
   * Pure in-process `handle_mcp_request(raw_json, manifest, default_fixtures, config)` plus newline-delimited `zir-agent mcp-stdio`.
   * Exposes deterministic `tools/list` (JSON Schema 2020-12) and `tools/call` for **`zir.check_plan`**, **`zir.inspect_plan`**, and **`zir.run_plan`**, returning MCP `2026-07-28` `"resultType": "complete"`, `"structuredContent"`, and backwards-compatible `content` text blocks.
   * **Locked security boundaries:** Ignores `_meta` and all client-supplied metadata for policy decisions; separates JSON-RPC protocol errors (`-32700` duplicate-key/parse error, `-32600` batch arrays / notifications / `null` IDs, `-32601` unknown method, `-32602` unknown tool / invalid params) from IFC policy denials (`isError: true` with exact diagnostic `code` and `repair` hint); rejects inline `"fixtures"` in `zir.run_plan` with `-32602` unless the host explicitly passes `--allow-request-fixtures` (`McpConfig { allow_request_fixtures: true }`).
-* **Embeddable Rust Library API (`src/lib.rs`, `tests/library_api.rs`):** Exports `verify_source`, `verify_json_plan`, `parse_json_plan`, `ir_to_json_plan`, `parse_json_fixtures`, `handle_mcp_request`, `McpConfig`, `execute_mock`, `repair_source`, `parse_json`, `parse_manifest`, `parse_fixtures`, `run_fuzz`, `run_fuzz_random_manifests`, `run_plan_parity_check`, and `run_bench`, with warning-free rustdoc and executable doctests.
+* **Safe-by-Default Discovery & Narrow Public Egress Secret Scanner (`v1.1.0`, `src/manifest.rs`, `src/scanner.rs`):**
+  * `synthesize_safe_manifest` preserves explicit host rules, defaults unconfigured discovered sources to `Private` + `Untrusted` (`max_uses = 1`), and keeps unconfigured outbound tools absent so default-deny `E_CAP_DENIED` fires (respecting source-vs-sink lattice polarity).
+  * `scan_secrets_bytes` / `scan_secrets_str` provide zero-allocation detection for API-key prefixes (`sk-`, `ghp_`, `AKIA`, `xoxb-`), boundary-checked `DDD-DD-DDDD` SSN patterns, and boundary-checked 13..=19 digit `LuhnCandidate` heuristics (explicitly documented as candidates).
+  * Opt-in egress guarding via SemVer-safe `#[non_exhaustive]` `ExecOptions` / `McpOptions` (`execute_mock_with_options`, `handle_mcp_request_with_options`, CLI `--scan-public-egress-secrets`) scans **only `Public` outbound tool arguments** (`E_RUNTIME_SECRET_EGRESS`), skipping `Private` arguments to avoid termination side channels and never lowering `Private -> Public`.
+* **Embeddable Rust Library API (`src/lib.rs`, `tests/library_api.rs`):** Exports `verify_source`, `verify_json_plan`, `parse_json_plan`, `ir_to_json_plan`, `parse_json_fixtures`, `handle_mcp_request`, `handle_mcp_request_with_options`, `McpConfig`, `McpOptions`, `execute_mock`, `execute_mock_with_options`, `ExecOptions`, `synthesize_safe_manifest`, `scan_secrets_bytes`, `repair_source`, `parse_json`, `parse_manifest`, `parse_fixtures`, `run_fuzz`, `run_fuzz_random_manifests`, `run_plan_parity_check`, and `run_bench`, with warning-free rustdoc and executable doctests.
 * **Two-Axis IFC Lattice + Structured `pc` Taint (`@if_eq` & Bounded `@for_each`):**
   * **Confidentiality:** `Public < Private`; **Integrity:** `Trusted < Untrusted`; strict delimited-release declassification (`E_DECLASSIFY_DENIED`, no list-level `@redact`).
   * **Structured branching & bounded loops:** `MAX_CONTROL_DEPTH = 4`, `MAX_LOOP_DEPTH = 1`, `MAX_LIST_LEN = 16`, length-to-`pc` taint, lexical `%item` binding, branch `max(then, else)` and overflow-safe loop `before + max_len * body_delta` capability budgets, empty-list (`len == 0`) execution, and `E_RUNTIME_LIST_LEN` defense-in-depth.
 * **Dual-Mode Paired Noninterference Fuzzer & 20-Case Repair Corpus:**
   * Fixed-manifest 10,000-case fuzzer (`examples/host.toml`, 0 counterexamples, bit-for-bit identical across v0.6.0–v1.0.0) + randomized multi-tool 5,000-case fuzzer (`--random-manifests` with `List<Record>`, `@for_each`, and empty-list oracle, 0 counterexamples) + 10 oracle mutation self-tests.
-* **Isolated Kani `0.68.0` Symbolic Proofs (`src/proofs.rs`, `.github/workflows/kani.yml`):** 18 verified harnesses (2,338 CBMC checks, 0 failures) behind `#[cfg(kani)]` run via `cargo kani --lib --output-format terse`:
-  * **12 Exhaustive / Boundary proofs:** `proof_confidentiality_lattice_axioms`, `proof_integrity_lattice_axioms`, `proof_select_eq_4way_taint_soundness`, `proof_axis_separation_soundness`, `proof_redactor_declassification_soundness`, `proof_pc_stack_monotonicity_and_sink_soundness`, `proof_branch_capability_budget_soundness`, `proof_json_depth_cap_enforced`, `proof_loop_capability_budget_soundness`, `proof_list_len_and_elem_pc_soundness`, `proof_mcp_id_and_error_classification_soundness`, and `proof_plan_depth_and_loop_caps_soundness`.
-  * **6 Bounded zero-allocation raw-byte proofs (`0x00..=0xFF`):** `proof_validate_domain_allowlist_bounded` (`len <= 6`), `proof_mask_secrets_into_slice_bounded` (`len <= 6`), `proof_format_single_pass_template_panic_free` (`len <= 5`), `proof_format_single_pass_no_placeholder_injection` (`len <= 8`), `proof_parse_placeholder_index_bounded` (`len <= 6`), and `proof_json_syntax_validator_bounded_panic_free` (`len <= 4`).
+* **Isolated Kani `0.68.0` Symbolic Proofs (`src/proofs.rs`, `.github/workflows/kani.yml`):** 21 verified harnesses behind `#[cfg(kani)]` run via `cargo kani --lib --output-format terse`:
+  * **13 Exhaustive / Boundary proofs:** `proof_confidentiality_lattice_axioms`, `proof_integrity_lattice_axioms`, `proof_select_eq_4way_taint_soundness`, `proof_axis_separation_soundness`, `proof_redactor_declassification_soundness`, `proof_pc_stack_monotonicity_and_sink_soundness`, `proof_branch_capability_budget_soundness`, `proof_json_depth_cap_enforced`, `proof_loop_capability_budget_soundness`, `proof_list_len_and_elem_pc_soundness`, `proof_mcp_id_and_error_classification_soundness`, `proof_plan_depth_and_loop_caps_soundness`, and `proof_is_ssn_pattern_11_soundness`.
+  * **8 Bounded zero-allocation raw-byte proofs (`0x00..=0xFF`):** `proof_validate_domain_allowlist_bounded` (`len <= 6`), `proof_mask_secrets_into_slice_bounded` (`len <= 6`), `proof_format_single_pass_template_panic_free` (`len <= 5`), `proof_format_single_pass_no_placeholder_injection` (`len <= 8`), `proof_parse_placeholder_index_bounded` (`len <= 6`), `proof_json_syntax_validator_bounded_panic_free` (`len <= 4`), `proof_luhn_digits_bounded_soundness` (`len <= 8` raw bytes + 6-digit single-error theorem + `13..=19` bounds), and `proof_scan_secrets_bytes_bounded_panic_free` (`len <= 8`).
 * **Zero external crates + `#![forbid(unsafe_code)]`:** Built purely on Rust `std`.
 
 ## v1.0.0 Stability & SemVer Guarantee
@@ -45,7 +49,7 @@ Starting at `v1.0.0`, `zir-agent` follows Semantic Versioning (`MAJOR.MINOR.PATC
 ## Quick Start
 
 ```bash
-# Run all 70 library unit tests, external integration test, and executable doctests (warnings denied)
+# Run all 75 library unit tests, external integration tests, and executable doctests (warnings denied)
 RUSTFLAGS="-D warnings" cargo test
 
 # Build zero-warning rustdoc documentation
@@ -62,11 +66,15 @@ cargo run --release -- mcp-stdio --manifest examples/host.toml --fixtures exampl
 cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000
 cargo run --release -- fuzz --random-manifests --seed 42 --cases 5000
 
-# Run all 18 Kani 0.68.0 symbolic proofs on the library target (requires kani-verifier 0.68.0)
+# Run opt-in Public-argument egress secret scanning
+cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --scan-public-egress-secrets
+! cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_egress_secret.toml --scan-public-egress-secrets
+
+# Run all 21 Kani 0.68.0 symbolic proofs on the library target (requires kani-verifier 0.68.0)
 cargo kani --lib --output-format terse
 ```
 
-## Explicit v1.0.0 Scope Boundary & Honest Limitations
+## Explicit v1.1.0 Scope Boundary & Honest Limitations
 
 * **Offline stateless policy gate only:** Provides embeddable Rust library `zir_agent`, strict JSON tool plans (`zir-plan/v1`), and newline-delimited MCP `2026-07-28` stdio JSON-RPC 2.0. No HTTP server, network sockets, OAuth, or live upstream tool forwarding.
 * **Host-owned fixtures by default:** `zir.run_plan` refuses inline caller `"fixtures"` (`-32602`) unless explicitly enabled by the host via `--allow-request-fixtures`.

@@ -2,6 +2,7 @@ use crate::checker::CheckedProgram;
 use crate::ir::{Instruction, Op};
 use crate::manifest::{CapSpec, Fixtures, HostManifest};
 use crate::scanner::scan_secrets_bytes;
+use crate::session::{SessionPolicy, SessionState};
 use crate::types::{
     parse_domain_allowlist_policy, parse_enum_policy, parse_keep_fields_policy, Confidentiality,
     Diagnostic,
@@ -250,12 +251,20 @@ pub(crate) fn validate_domain_allowlist_pure(val: &str, allowed_domain: &str) ->
     validate_domain_allowlist_bytes(val.as_bytes(), allowed_domain.as_bytes())
 }
 
+struct SessionExecCtx<'a> {
+    manifest: &'a HostManifest,
+    policy: &'a SessionPolicy,
+    state: &'a mut SessionState,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_block(
     instructions: &[Instruction],
     cap_map: &BTreeMap<String, String>,
     list_max_lens: &BTreeMap<String, usize>,
     fixtures: &Fixtures,
     public_egress_guard: Option<&HostManifest>,
+    session_ctx: &mut Option<SessionExecCtx<'_>>,
     env: &mut BTreeMap<String, RuntimeVal>,
     transcript: &mut Vec<ToolCallRecord>,
 ) -> Result<(), Diagnostic> {
@@ -276,6 +285,11 @@ fn execute_block(
                             ),
                         )
                     })?;
+                    if let Some(ctx) = session_ctx.as_mut() {
+                        if let Some(spec) = ctx.manifest.caps.get(cap_name) {
+                            ctx.state.record_source_read(spec);
+                        }
+                    }
                     if items.len() > max_len {
                         return Err(Diagnostic::new(
                             "E_RUNTIME_LIST_LEN",
@@ -297,6 +311,11 @@ fn execute_block(
                             format!("missing fixture section [fixtures.\"{}\"]", cap_name),
                         )
                     })?;
+                    if let Some(ctx) = session_ctx.as_mut() {
+                        if let Some(spec) = ctx.manifest.caps.get(cap_name) {
+                            ctx.state.record_source_read(spec);
+                        }
+                    }
                     env.insert(dst, RuntimeVal::Record(rec.clone()));
                 }
             }
@@ -423,6 +442,15 @@ fn execute_block(
                     };
                     resolved_args.push((k.clone(), v));
                 }
+                if let Some(ctx) = session_ctx.as_mut() {
+                    ctx.state.check_and_record_call(
+                        &tool_name,
+                        &resolved_args,
+                        ctx.manifest,
+                        ctx.policy,
+                        line,
+                    )?;
+                }
                 if let Some(host_manifest) = public_egress_guard {
                     if let Some(CapSpec::Tool {
                         args: arg_policies, ..
@@ -473,7 +501,7 @@ fn execute_block(
                     lhs_s == rhs_s
                 };
                 let chosen = if cond { then_body } else { else_body };
-                execute_block(chosen, cap_map, list_max_lens, fixtures, public_egress_guard, env, transcript)?;
+                execute_block(chosen, cap_map, list_max_lens, fixtures, public_egress_guard, session_ctx, env, transcript)?;
             }
             Op::ForEach {
                 item_reg,
@@ -489,7 +517,7 @@ fn execute_block(
                 for item in items {
                     let mut loop_env = env.clone();
                     loop_env.insert(item_reg.clone(), RuntimeVal::Record(item));
-                    execute_block(body, cap_map, list_max_lens, fixtures, public_egress_guard, &mut loop_env, transcript)?;
+                    execute_block(body, cap_map, list_max_lens, fixtures, public_egress_guard, session_ctx, &mut loop_env, transcript)?;
                 }
             }
         }
@@ -525,12 +553,14 @@ pub fn execute_mock(
 ) -> Result<Vec<ToolCallRecord>, Diagnostic> {
     let mut env: BTreeMap<String, RuntimeVal> = BTreeMap::new();
     let mut transcript: Vec<ToolCallRecord> = Vec::new();
+    let mut no_session = None;
     execute_block(
         &checked.instructions,
         &checked.cap_map,
         &checked.list_max_lens,
         fixtures,
         None,
+        &mut no_session,
         &mut env,
         &mut transcript,
     )?;
@@ -552,14 +582,69 @@ pub fn execute_mock_with_options(
     } else {
         None
     };
+    let mut no_session = None;
     execute_block(
         &checked.instructions,
         &checked.cap_map,
         &checked.list_max_lens,
         fixtures,
         guard,
+        &mut no_session,
         &mut env,
         &mut transcript,
     )?;
     Ok(transcript)
+}
+
+/// Additive offline mocked executor enforcing a host-owned, non-serialized 3-lock `SessionState`
+/// alongside `ExecOptions`.
+///
+/// Transactional semantics:
+/// - Executes against a staged copy of `session`.
+/// - On `Ok`, commits all updated counters (`public_bytes_used`, `public_calls_used`, `untrusted_seen`).
+/// - On `Err`, rolls back `public_bytes_used` and `public_calls_used` while still latching
+///   `untrusted_seen` if any `Untrusted` source was read before the error (closing error-echo taint escapes).
+pub fn execute_mock_with_session(
+    checked: &CheckedProgram,
+    fixtures: &Fixtures,
+    manifest: &HostManifest,
+    options: &ExecOptions,
+    policy: &SessionPolicy,
+    session: &mut SessionState,
+) -> Result<Vec<ToolCallRecord>, Diagnostic> {
+    let mut env: BTreeMap<String, RuntimeVal> = BTreeMap::new();
+    let mut transcript: Vec<ToolCallRecord> = Vec::new();
+    let guard = if options.scan_public_egress_secrets {
+        Some(manifest)
+    } else {
+        None
+    };
+    let mut staged = session.stage();
+    let result = {
+        let mut sctx = Some(SessionExecCtx {
+            manifest,
+            policy,
+            state: &mut staged,
+        });
+        execute_block(
+            &checked.instructions,
+            &checked.cap_map,
+            &checked.list_max_lens,
+            fixtures,
+            guard,
+            &mut sctx,
+            &mut env,
+            &mut transcript,
+        )
+    };
+    match result {
+        Ok(()) => {
+            session.commit_ok(staged);
+            Ok(transcript)
+        }
+        Err(diag) => {
+            session.commit_err(&staged);
+            Err(diag)
+        }
+    }
 }

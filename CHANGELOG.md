@@ -3,6 +3,26 @@
 All notable changes to `zir-agent` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `v1.0.0`.
 
+## [1.2.0] - 2026-12-20
+
+Strictly additive minor release adding a host-owned, non-serialized 3-lock `SessionState`, dual-mode `check-drift` (manifest polarity + MCP `tools/list` rug-pull detection), and 4 new exhaustive Kani `0.68.0` symbolic proofs (21 -> 25). All frozen `1.x` types (`HostManifest`, `CapSpec`, `ExecOptions`, `McpConfig`, `McpOptions`, `schemas/zir-plan-v1.schema.json`) and APIs remain untouched and backwards-compatible.
+
+### Added
+- **Host-owned, non-serialized 3-lock `SessionState` (`src/session.rs`):**
+  - SemVer-safe `#[non_exhaustive]` `SessionPolicy` (`max_session_public_bytes`, `max_session_public_calls`, per-sink `deny_if_session_untrusted`) and opaque `SessionState` with zero JSON/MCP serialization or reset channels.
+  - Additive execution/MCP entrypoints (`execute_mock_with_session`, `handle_mcp_request_with_session`) and host CLI flags (`--max-session-public-bytes`, `--max-session-public-calls`, repeatable `--deny-if-session-untrusted`) on `run` and `mcp-stdio`.
+  - Transactional egress rollback on turn errors paired with monotonic `untrusted_seen` latching even on `Err` (closing `E_RUNTIME_VALIDATE` error-echo taint escapes), overflow-safe `checked_add` accounting, and exemption of all-`Private` sinks from Public budgets.
+  - Three hard-denial diagnostic codes (`repair: null`): `E_SESSION_PUBLIC_BYTES_EXCEEDED`, `E_SESSION_PUBLIC_CALLS_EXCEEDED`, and `E_SESSION_UNTRUSTED_SINK`.
+- **Dual-mode `check-drift` (`src/drift.rs`, `zir-agent check-drift`):**
+  - **Mode A (`check_manifest_drift`, `--baseline` / `--candidate`):** Enforces exact source-vs-sink 2-axis lattice polarity (`E_DRIFT_EXPANSION` on relaxations/additions; tightenings pass by default and fail under `--strict` with `E_DRIFT_STRICT`).
+  - **Mode B (`check_mcp_tools_drift`, `--tools-baseline` / `--tools-candidate`):** Parses strictly via `src/json.rs` and compares every MCP tool field (`description`, `title`, `inputSchema`, `outputSchema`, `annotations`) using exact structural `JsonValue` equality (`E_DRIFT_TOOL_CHANGED`), catching silent tool-description rug-pulls.
+- **4 new exhaustive Kani `0.68.0` symbolic proofs (`src/proofs.rs`, 21 -> 25 total):** `proof_session_three_locks_soundness`, `proof_session_transactional_commit_and_untrusted_latch`, `proof_manifest_drift_polarity_soundness`, and `proof_tool_effect_confidentiality_public_accounting`.
+- **Unit, integration, doctest, and CI coverage:** 8 new library unit tests (`75 -> 83`), 1 new external integration test (`tests/library_api.rs`), executable `v1.2.0` doctest, 5 new example fixtures, and multi-turn `mcp-stdio` + `check-drift` CI steps.
+
+### Changed
+- **`.github/workflows/release.yml`:** Removed `generate_release_notes: true` so `softprops/action-gh-release@v3` preserves manually authored GitHub Release highlights when attaching binaries and `SHA256SUMS`.
+- **`.github/workflows/kani.yml`:** Added `src/session.rs` and `src/drift.rs` to the `paths:` trigger list.
+
 ## [1.1.1] - 2026-12-20
 
 Zero-core-code patch release adding automated multi-OS release binaries, verified starter policy templates, and LLM integration documentation while leaving `src/` and the frozen `schemas/zir-plan-v1.schema.json` wire contract untouched.

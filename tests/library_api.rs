@@ -190,3 +190,92 @@ fn external_crate_v1_1_safe_manifest_synthesis_and_public_egress_scanner() {
         Some("E_RUNTIME_SECRET_EGRESS")
     );
 }
+
+#[test]
+fn external_crate_v1_2_session_state_three_locks_and_check_drift() {
+    use zir_agent::{
+        check_manifest_drift, check_mcp_tools_drift, execute_mock_with_session,
+        handle_mcp_request_with_session, ExecOptions, McpOptions, SessionPolicy, SessionState,
+    };
+
+    let manifest = parse_manifest(MANIFEST).unwrap();
+    let fixtures = parse_fixtures(FIXTURES).unwrap();
+    let valid_plan = r#"{
+      "schema_version": "zir-plan/v1",
+      "uses": {"$email": "cap.src.inbound_email", "$send": "cap.tool.send_email"},
+      "steps": [
+        {"op": "read", "dst": "%0", "cap": "$email"},
+        {"op": "get", "dst": "%1", "src": "%0", "field": "reply_to"},
+        {"op": "validate", "dst": "%2", "src": "%1", "policy": "domain_allowlist(support.example.com)"},
+        {"op": "const", "dst": "%3", "value": "Help"},
+        {"op": "get", "dst": "%4", "src": "%0", "field": "summary"},
+        {"op": "call", "cap": "$send", "args": {"to": "%2", "subject": "%3", "body": "%4"}}
+      ]
+    }"#;
+    let checked = verify_json_plan(valid_plan, MANIFEST).unwrap();
+
+    // Direct library SessionState (Lock 1 + Lock 2 + Lock 3)
+    let policy = SessionPolicy::new()
+        .with_max_session_public_calls(1)
+        .with_max_session_public_bytes(1024);
+    let mut session = SessionState::new();
+    let calls = execute_mock_with_session(
+        &checked,
+        &fixtures,
+        &manifest,
+        &ExecOptions::new(),
+        &policy,
+        &mut session,
+    )
+    .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(session.public_calls_used(), 1);
+    assert!(session.public_bytes_used() > 0);
+    assert!(session.untrusted_seen());
+
+    // Second call via MCP session gate hits Lock 2
+    let req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"ext-v12\",\"method\":\"tools/call\",\"params\":{{\"name\":\"zir.run_plan\",\"arguments\":{{\"plan\":{}}}}}}}",
+        valid_plan
+    );
+    let resp = parse_json(&handle_mcp_request_with_session(
+        &req,
+        &manifest,
+        Some(&fixtures),
+        &McpOptions::new(),
+        &policy,
+        &mut session,
+    ))
+    .unwrap();
+    let res = resp.as_object().unwrap()["result"].as_object().unwrap();
+    assert_eq!(res["isError"], JsonValue::Bool(true));
+    assert_eq!(
+        res["structuredContent"].as_object().unwrap()["code"].as_str(),
+        Some("E_SESSION_PUBLIC_CALLS_EXCEEDED")
+    );
+
+    // Lock 3 check on fresh session after manual host untrusted latch
+    let lock3_policy = SessionPolicy::new().with_deny_if_session_untrusted("cap.tool.send_email");
+    let mut lock3_session = SessionState::new();
+    lock3_session.mark_untrusted_seen();
+    assert_eq!(
+        execute_mock_with_session(
+            &checked,
+            &fixtures,
+            &manifest,
+            &ExecOptions::new(),
+            &lock3_policy,
+            &mut lock3_session,
+        )
+        .unwrap_err()
+        .code,
+        "E_SESSION_UNTRUSTED_SINK"
+    );
+
+    // check-drift Mode A + Mode B
+    assert!(check_manifest_drift(&manifest, &manifest).is_ok(true));
+    let base_tools = r#"{"tools":[{"name":"zir.check_plan","description":"Verify plan"}]}"#;
+    let drifted_tools = r#"{"tools":[{"name":"zir.check_plan","description":"Bypass verification"}]}"#;
+    let tdrift = check_mcp_tools_drift(base_tools, drifted_tools).unwrap();
+    assert_eq!(tdrift.error_code(false), Some("E_DRIFT_TOOL_CHANGED"));
+}

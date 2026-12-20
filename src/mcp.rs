@@ -1,5 +1,6 @@
 use crate::checker::{check_program, CheckedProgram};
-use crate::exec::{execute_mock_with_options, ExecOptions, ToolCallRecord};
+use crate::exec::{execute_mock_with_options, execute_mock_with_session, ExecOptions, ToolCallRecord};
+use crate::session::{SessionPolicy, SessionState};
 use crate::json::{parse_json, JsonNumber, JsonValue};
 use crate::manifest::{Fixtures, HostManifest};
 use crate::plan::{compile_json_plan_value, parse_json_fixtures_value};
@@ -274,6 +275,38 @@ pub fn handle_mcp_request_with_options(
     default_fixtures: Option<&Fixtures>,
     options: &McpOptions,
 ) -> String {
+    handle_mcp_request_internal(raw_json, manifest, default_fixtures, options, None)
+}
+
+/// Additive MCP `2026-07-28` JSON-RPC 2.0 policy gate enforcing a host-owned, non-serialized
+/// 3-lock `SessionState` across `zir.run_plan` calls.
+///
+/// The session state is strictly host-owned and never exposed, accepted, or reset via JSON-RPC
+/// parameters or `_meta`.
+pub fn handle_mcp_request_with_session(
+    raw_json: &str,
+    manifest: &HostManifest,
+    default_fixtures: Option<&Fixtures>,
+    options: &McpOptions,
+    policy: &SessionPolicy,
+    session: &mut SessionState,
+) -> String {
+    handle_mcp_request_internal(
+        raw_json,
+        manifest,
+        default_fixtures,
+        options,
+        Some((policy, session)),
+    )
+}
+
+fn handle_mcp_request_internal(
+    raw_json: &str,
+    manifest: &HostManifest,
+    default_fixtures: Option<&Fixtures>,
+    options: &McpOptions,
+    session_ctx: Option<(&SessionPolicy, &mut SessionState)>,
+) -> String {
     let root = match parse_json(raw_json) {
         Ok(v) => v,
         Err(e) => {
@@ -529,7 +562,23 @@ pub fn handle_mcp_request_with_options(
 
                     let exec_opts = ExecOptions::new()
                         .with_scan_public_egress_secrets(options.scan_public_egress_secrets);
-                    match execute_mock_with_options(&checked, active_fixtures, manifest, &exec_opts) {
+                    let exec_res = match session_ctx {
+                        Some((policy, session)) => execute_mock_with_session(
+                            &checked,
+                            active_fixtures,
+                            manifest,
+                            &exec_opts,
+                            policy,
+                            session,
+                        ),
+                        None => execute_mock_with_options(
+                            &checked,
+                            active_fixtures,
+                            manifest,
+                            &exec_opts,
+                        ),
+                    };
+                    match exec_res {
                         Ok(calls) => {
                             let body = render_transcript_json(&calls);
                             mcp_tool_result(&id_json, &body, false)

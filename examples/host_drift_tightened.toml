@@ -1,0 +1,23 @@
+# Tightened variant of examples/host.toml (drops cap.tool.audit_log)
+# Passes default `zir-agent check-drift`, fails under `--strict` (E_DRIFT_STRICT).
+
+[caps."cap.src.inbound_email"]
+kind = "source"
+type = "Record"
+confidentiality = "Public"
+integrity = "Untrusted"
+max_uses = 1
+
+[caps."cap.src.crm_customer"]
+kind = "source"
+type = "Record"
+confidentiality = "Private"
+integrity = "Trusted"
+max_uses = 1
+
+[caps."cap.tool.send_email"]
+kind = "tool"
+args = ["to:Str:Public:Trusted", "subject:Str:Public:Trusted", "body:Str:Public:Untrusted"]
+allowed_redactors = ["keep_fields(tier,status)", "mask_secrets"]
+allowed_validators = ["domain_allowlist(support.example.com)", "enum(billing,tech,general)"]
+max_uses = 1

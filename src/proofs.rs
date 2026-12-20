@@ -1,3 +1,11 @@
+use crate::drift::{
+    classify_budget_change, classify_sink_conf_change, classify_sink_integ_change,
+    classify_source_conf_change, classify_source_integ_change, PolarityChange,
+};
+use crate::session::{
+    check_session_call_locks, commit_session_turn, is_public_effect_min_conf, source_is_untrusted,
+    SessionCounters, SessionLockError,
+};
 use crate::exec::{
     format_max_out_len, format_single_pass_into_slice, mask_max_out_len, mask_secrets_into_slice,
     parse_placeholder_index, validate_domain_allowlist_bytes,
@@ -687,4 +695,233 @@ fn proof_scan_secrets_bytes_bounded_panic_free() {
             len: 8,
         })
     );
+}
+
+fn any_opt_usize() -> Option<usize> {
+    if kani::any() {
+        Some(kani::any())
+    } else {
+        None
+    }
+}
+
+fn any_opt_conf() -> Option<Confidentiality> {
+    if kani::any() {
+        Some(any_conf())
+    } else {
+        None
+    }
+}
+
+fn any_opt_integ() -> Option<Integrity> {
+    if kani::any() {
+        Some(any_integ())
+    } else {
+        None
+    }
+}
+
+/// EXHAUSTIVE PROOF 22: Host-owned 3-lock `SessionState` call transition soundness, overflow safety,
+/// Lock 3 priority, counter monotonicity, and zero-leak accounting for all-`Private` sinks.
+#[kani::proof]
+fn proof_session_three_locks_soundness() {
+    let counters = SessionCounters {
+        public_bytes_used: kani::any(),
+        public_calls_used: kani::any(),
+        untrusted_seen: kani::any(),
+    };
+    let max_bytes = any_opt_usize();
+    let max_calls = any_opt_usize();
+    let sink_denied: bool = kani::any();
+    let is_public_effect: bool = kani::any();
+    let arg_bytes: usize = kani::any();
+
+    let res = check_session_call_locks(
+        counters,
+        max_bytes,
+        max_calls,
+        sink_denied,
+        is_public_effect,
+        arg_bytes,
+    );
+
+    if counters.untrusted_seen && sink_denied {
+        assert_eq!(res, Err(SessionLockError::UntrustedSinkDenied));
+        return;
+    }
+
+    if !is_public_effect {
+        assert_eq!(res, Ok(counters));
+        return;
+    }
+
+    match counters.public_calls_used.checked_add(1) {
+        None => {
+            assert_eq!(res, Err(SessionLockError::PublicCallsExceeded));
+            return;
+        }
+        Some(next_calls) => {
+            if let Some(limit) = max_calls {
+                if next_calls > limit {
+                    assert_eq!(res, Err(SessionLockError::PublicCallsExceeded));
+                    return;
+                }
+            }
+            match counters.public_bytes_used.checked_add(arg_bytes) {
+                None => {
+                    assert_eq!(res, Err(SessionLockError::PublicBytesExceeded));
+                    return;
+                }
+                Some(next_bytes) => {
+                    if let Some(limit) = max_bytes {
+                        if next_bytes > limit {
+                            assert_eq!(res, Err(SessionLockError::PublicBytesExceeded));
+                            return;
+                        }
+                    }
+                    let committed = res.expect("all 3 locks satisfied without overflow");
+                    assert_eq!(committed.public_calls_used, next_calls);
+                    assert_eq!(committed.public_bytes_used, next_bytes);
+                    assert!(committed.public_calls_used > counters.public_calls_used);
+                    assert!(committed.public_bytes_used >= counters.public_bytes_used);
+                    assert_eq!(committed.untrusted_seen, counters.untrusted_seen);
+                }
+            }
+        }
+    }
+}
+
+/// EXHAUSTIVE PROOF 23: Transactional egress rollback on failed turns paired with monotonic
+/// `untrusted_seen` latching even on `Err`, plus exhaustive `source_is_untrusted` classification.
+#[kani::proof]
+fn proof_session_transactional_commit_and_untrusted_latch() {
+    let before = SessionCounters {
+        public_bytes_used: kani::any(),
+        public_calls_used: kani::any(),
+        untrusted_seen: kani::any(),
+    };
+    let staged = SessionCounters {
+        public_bytes_used: kani::any(),
+        public_calls_used: kani::any(),
+        untrusted_seen: kani::any(),
+    };
+    kani::assume(staged.public_bytes_used >= before.public_bytes_used);
+    kani::assume(staged.public_calls_used >= before.public_calls_used);
+    kani::assume(!before.untrusted_seen || staged.untrusted_seen);
+
+    let turn_ok: bool = kani::any();
+    let after = commit_session_turn(before, staged, turn_ok);
+
+    // Monotonicity: untrusted_seen can NEVER transition true -> false.
+    if before.untrusted_seen {
+        assert!(after.untrusted_seen);
+    }
+    // Even on failed turns, newly observed untrusted reads MUST latch.
+    if staged.untrusted_seen {
+        assert!(after.untrusted_seen);
+    }
+    if turn_ok {
+        assert_eq!(after, staged);
+    } else {
+        assert_eq!(after.public_bytes_used, before.public_bytes_used);
+        assert_eq!(after.public_calls_used, before.public_calls_used);
+        assert_eq!(
+            after.untrusted_seen,
+            before.untrusted_seen || staged.untrusted_seen
+        );
+    }
+
+    // Exhaustive source_is_untrusted check over container + optional element integrity.
+    let c_integ = any_integ();
+    let e_integ = any_opt_integ();
+    let untrusted = source_is_untrusted(c_integ, e_integ);
+    assert_eq!(
+        untrusted,
+        c_integ == Integrity::Untrusted || e_integ == Some(Integrity::Untrusted)
+    );
+}
+
+/// EXHAUSTIVE PROOF 24: Source-vs-sink lattice polarity soundness and antisymmetry for `check-drift`.
+#[kani::proof]
+fn proof_manifest_drift_polarity_soundness() {
+    let c1 = any_conf();
+    let c2 = any_conf();
+    let i1 = any_integ();
+    let i2 = any_integ();
+
+    // Reflexivity on identical labels.
+    assert_eq!(classify_source_conf_change(c1, c1), PolarityChange::Unchanged);
+    assert_eq!(classify_sink_conf_change(c1, c1), PolarityChange::Unchanged);
+    assert_eq!(classify_source_integ_change(i1, i1), PolarityChange::Unchanged);
+    assert_eq!(classify_sink_integ_change(i1, i1), PolarityChange::Unchanged);
+
+    // Source vs. Sink polarity is strictly inverted on both axes.
+    match classify_source_conf_change(c1, c2) {
+        PolarityChange::Unchanged => assert_eq!(classify_sink_conf_change(c1, c2), PolarityChange::Unchanged),
+        PolarityChange::Expansion => assert_eq!(classify_sink_conf_change(c1, c2), PolarityChange::Tightening),
+        PolarityChange::Tightening => assert_eq!(classify_sink_conf_change(c1, c2), PolarityChange::Expansion),
+    }
+    match classify_source_integ_change(i1, i2) {
+        PolarityChange::Unchanged => assert_eq!(classify_sink_integ_change(i1, i2), PolarityChange::Unchanged),
+        PolarityChange::Expansion => assert_eq!(classify_sink_integ_change(i1, i2), PolarityChange::Tightening),
+        PolarityChange::Tightening => assert_eq!(classify_sink_integ_change(i1, i2), PolarityChange::Expansion),
+    }
+
+    // Exact directional anchors.
+    assert_eq!(
+        classify_source_conf_change(Confidentiality::Private, Confidentiality::Public),
+        PolarityChange::Expansion
+    );
+    assert_eq!(
+        classify_sink_conf_change(Confidentiality::Public, Confidentiality::Private),
+        PolarityChange::Expansion
+    );
+    assert_eq!(
+        classify_source_integ_change(Integrity::Untrusted, Integrity::Trusted),
+        PolarityChange::Expansion
+    );
+    assert_eq!(
+        classify_sink_integ_change(Integrity::Trusted, Integrity::Untrusted),
+        PolarityChange::Expansion
+    );
+
+    // Budget polarity monotonicity and antisymmetry.
+    let b1: usize = kani::any();
+    let b2: usize = kani::any();
+    let bc = classify_budget_change(b1, b2);
+    if b1 == b2 {
+        assert_eq!(bc, PolarityChange::Unchanged);
+    } else if b2 > b1 {
+        assert_eq!(bc, PolarityChange::Expansion);
+        assert_eq!(classify_budget_change(b2, b1), PolarityChange::Tightening);
+    } else {
+        assert_eq!(bc, PolarityChange::Tightening);
+        assert_eq!(classify_budget_change(b2, b1), PolarityChange::Expansion);
+    }
+}
+
+/// EXHAUSTIVE PROOF 25: `Public`-effect tool accounting matches `tool_effect_bounds` and guarantees
+/// all-`Private` sinks consume 0 public calls and 0 public bytes even under zero-budget caps.
+#[kani::proof]
+fn proof_tool_effect_confidentiality_public_accounting() {
+    let min_conf = any_opt_conf();
+    let is_pub = is_public_effect_min_conf(min_conf);
+
+    match min_conf {
+        None | Some(Confidentiality::Public) => assert!(is_pub),
+        Some(Confidentiality::Private) => assert!(!is_pub),
+    }
+
+    if min_conf == Some(Confidentiality::Private) {
+        let counters = SessionCounters {
+            public_bytes_used: kani::any(),
+            public_calls_used: kani::any(),
+            untrusted_seen: kani::any(),
+        };
+        let arg_bytes: usize = kani::any();
+        // Even with max_public_bytes = Some(0) and max_public_calls = Some(0), an all-Private sink
+        // (when not explicitly listed in deny_if_session_untrusted) succeeds with unchanged budgets.
+        let res = check_session_call_locks(counters, Some(0), Some(0), false, is_pub, arg_bytes);
+        assert_eq!(res, Ok(counters));
+    }
 }

@@ -1,7 +1,9 @@
-use crate::exec::{execute_mock, execute_mock_with_options, ExecOptions};
+use crate::drift::{check_manifest_drift, check_mcp_tools_drift};
+use crate::exec::{execute_mock, execute_mock_with_options, execute_mock_with_session, ExecOptions};
 use crate::fuzz::{run_bench, run_fuzz, run_fuzz_random_manifests};
 use crate::manifest::{parse_fixtures, parse_manifest};
-use crate::mcp::{handle_mcp_request_with_options, McpOptions};
+use crate::mcp::{handle_mcp_request_with_options, handle_mcp_request_with_session, McpOptions};
+use crate::session::{SessionPolicy, SessionState};
 use crate::plan::{parse_json_fixtures, verify_json_plan};
 use crate::repair::repair_source;
 use crate::types::{json_escape, Diagnostic};
@@ -27,6 +29,14 @@ struct CliArgs {
     json_fixtures_path: Option<String>,
     allow_request_fixtures: bool,
     scan_public_egress_secrets: bool,
+    max_session_public_bytes: Option<usize>,
+    max_session_public_calls: Option<usize>,
+    deny_if_session_untrusted: Vec<String>,
+    baseline_path: Option<String>,
+    candidate_path: Option<String>,
+    tools_baseline_path: Option<String>,
+    tools_candidate_path: Option<String>,
+    strict: bool,
     out_path: Option<String>,
     seed: u64,
     cases: usize,
@@ -39,22 +49,24 @@ fn usage() {
     eprintln!("Usage:");
     eprintln!("  zir-agent check (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> [--format text|json]");
     eprintln!("  zir-agent inspect (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> [--format text|json]");
-    eprintln!("  zir-agent run (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> (--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>) [--scan-public-egress-secrets] [--format text|json]");
+    eprintln!("  zir-agent run (<pipeline.zir> | --plan <plan.json>) --manifest <host.toml> (--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>) [--scan-public-egress-secrets] [--max-session-public-bytes <n>] [--max-session-public-calls <n>] [--deny-if-session-untrusted <cap.tool>] [--format text|json]");
     eprintln!("  zir-agent repair <pipeline.zir> --manifest <host.toml> [--max-steps <n>] [--out <repaired.zir>] [--format text|json]");
     eprintln!("  zir-agent fuzz --manifest <host.toml> [--seed <u64>] [--cases <n>] [--format text|json]");
     eprintln!("  zir-agent fuzz --random-manifests [--seed <u64>] [--cases <n>] [--format text|json]");
     eprintln!("  zir-agent bench <pipeline.zir> --manifest <host.toml> [--fixtures <fixtures.toml>] [--iterations <n>] [--format text|json]");
-    eprintln!("  zir-agent mcp-stdio --manifest <host.toml> [--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>] [--allow-request-fixtures] [--scan-public-egress-secrets]");
+    eprintln!("  zir-agent mcp-stdio --manifest <host.toml> [--fixtures <fixtures.toml> | --json-fixtures <fixtures.json>] [--allow-request-fixtures] [--scan-public-egress-secrets] [--max-session-public-bytes <n>] [--max-session-public-calls <n>] [--deny-if-session-untrusted <cap.tool>]");
+    eprintln!("  zir-agent check-drift --baseline <old_host.toml> --candidate <new_host.toml> [--strict] [--format text|json]");
+    eprintln!("  zir-agent check-drift --tools-baseline <old_tools.json> --tools-candidate <new_tools.json> [--strict] [--format text|json]");
 }
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if args.len() < 2 {
-        return Err("missing subcommand (expected 'check', 'inspect', 'run', 'repair', 'fuzz', 'bench', or 'mcp-stdio')".to_string());
+        return Err("missing subcommand (expected 'check', 'inspect', 'run', 'repair', 'fuzz', 'bench', 'mcp-stdio', or 'check-drift')".to_string());
     }
     let cmd = args[1].clone();
     if !matches!(
         cmd.as_str(),
-        "check" | "inspect" | "run" | "repair" | "fuzz" | "bench" | "mcp-stdio"
+        "check" | "inspect" | "run" | "repair" | "fuzz" | "bench" | "mcp-stdio" | "check-drift"
     ) {
         return Err(format!("unknown subcommand '{}'", cmd));
     }
@@ -67,6 +79,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut json_fixtures_path: Option<String> = None;
     let mut allow_request_fixtures = false;
     let mut scan_public_egress_secrets = false;
+    let mut max_session_public_bytes: Option<usize> = None;
+    let mut max_session_public_calls: Option<usize> = None;
+    let mut deny_if_session_untrusted: Vec<String> = Vec::new();
+    let mut baseline_path: Option<String> = None;
+    let mut candidate_path: Option<String> = None;
+    let mut tools_baseline_path: Option<String> = None;
+    let mut tools_candidate_path: Option<String> = None;
+    let mut strict = false;
     let mut out_path: Option<String> = None;
     let mut seed: u64 = 42;
     let mut cases: usize = 10_000;
@@ -99,6 +119,76 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             allow_request_fixtures = true;
         } else if a == "--scan-public-egress-secrets" {
             scan_public_egress_secrets = true;
+        } else if a == "--max-session-public-bytes" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected non-negative integer after --max-session-public-bytes".to_string());
+            }
+            let n: usize = args[i]
+                .parse()
+                .map_err(|_| format!("invalid --max-session-public-bytes '{}'", args[i]))?;
+            max_session_public_bytes = Some(n);
+        } else if let Some(val) = a.strip_prefix("--max-session-public-bytes=") {
+            let n: usize = val
+                .parse()
+                .map_err(|_| format!("invalid --max-session-public-bytes '{}'", val))?;
+            max_session_public_bytes = Some(n);
+        } else if a == "--max-session-public-calls" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected non-negative integer after --max-session-public-calls".to_string());
+            }
+            let n: usize = args[i]
+                .parse()
+                .map_err(|_| format!("invalid --max-session-public-calls '{}'", args[i]))?;
+            max_session_public_calls = Some(n);
+        } else if let Some(val) = a.strip_prefix("--max-session-public-calls=") {
+            let n: usize = val
+                .parse()
+                .map_err(|_| format!("invalid --max-session-public-calls '{}'", val))?;
+            max_session_public_calls = Some(n);
+        } else if a == "--deny-if-session-untrusted" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected capability name after --deny-if-session-untrusted".to_string());
+            }
+            deny_if_session_untrusted.push(args[i].clone());
+        } else if let Some(val) = a.strip_prefix("--deny-if-session-untrusted=") {
+            deny_if_session_untrusted.push(val.to_string());
+        } else if a == "--baseline" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected file path after --baseline".to_string());
+            }
+            baseline_path = Some(args[i].clone());
+        } else if let Some(val) = a.strip_prefix("--baseline=") {
+            baseline_path = Some(val.to_string());
+        } else if a == "--candidate" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected file path after --candidate".to_string());
+            }
+            candidate_path = Some(args[i].clone());
+        } else if let Some(val) = a.strip_prefix("--candidate=") {
+            candidate_path = Some(val.to_string());
+        } else if a == "--tools-baseline" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected file path after --tools-baseline".to_string());
+            }
+            tools_baseline_path = Some(args[i].clone());
+        } else if let Some(val) = a.strip_prefix("--tools-baseline=") {
+            tools_baseline_path = Some(val.to_string());
+        } else if a == "--tools-candidate" {
+            i += 1;
+            if i >= args.len() {
+                return Err("expected file path after --tools-candidate".to_string());
+            }
+            tools_candidate_path = Some(args[i].clone());
+        } else if let Some(val) = a.strip_prefix("--tools-candidate=") {
+            tools_candidate_path = Some(val.to_string());
+        } else if a == "--strict" {
+            strict = true;
         } else if a == "--fixtures" {
             i += 1;
             if i >= args.len() {
@@ -209,6 +299,42 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if scan_public_egress_secrets && !matches!(cmd.as_str(), "run" | "mcp-stdio") {
         return Err("--scan-public-egress-secrets is only valid with 'run' or 'mcp-stdio'".to_string());
     }
+    let has_session_flags = max_session_public_bytes.is_some()
+        || max_session_public_calls.is_some()
+        || !deny_if_session_untrusted.is_empty();
+    if has_session_flags && !matches!(cmd.as_str(), "run" | "mcp-stdio") {
+        return Err(
+            "--max-session-public-bytes, --max-session-public-calls, and --deny-if-session-untrusted are only valid with 'run' or 'mcp-stdio'"
+                .to_string(),
+        );
+    }
+    let has_manifest_drift_flags = baseline_path.is_some() || candidate_path.is_some();
+    let has_tools_drift_flags = tools_baseline_path.is_some() || tools_candidate_path.is_some();
+    if (has_manifest_drift_flags || has_tools_drift_flags || strict) && cmd != "check-drift" {
+        return Err(
+            "--baseline, --candidate, --tools-baseline, --tools-candidate, and --strict are only valid with 'check-drift'"
+                .to_string(),
+        );
+    }
+    if cmd == "check-drift" {
+        if manifest_path.is_some() || ir_path.is_some() || plan_path.is_some() || fixtures_path.is_some() || json_fixtures_path.is_some() {
+            return Err("check-drift only accepts (--baseline + --candidate) OR (--tools-baseline + --tools-candidate), plus optional --strict and --format".to_string());
+        }
+        if has_manifest_drift_flags && has_tools_drift_flags {
+            return Err("cannot combine manifest drift (--baseline/--candidate) with MCP tools drift (--tools-baseline/--tools-candidate)".to_string());
+        }
+        if has_manifest_drift_flags {
+            if baseline_path.is_none() || candidate_path.is_none() {
+                return Err("manifest drift mode requires both --baseline <old_host.toml> and --candidate <new_host.toml>".to_string());
+            }
+        } else if has_tools_drift_flags {
+            if tools_baseline_path.is_none() || tools_candidate_path.is_none() {
+                return Err("MCP tools drift mode requires both --tools-baseline <old_tools.json> and --tools-candidate <new_tools.json>".to_string());
+            }
+        } else {
+            return Err("check-drift requires either (--baseline + --candidate) or (--tools-baseline + --tools-candidate)".to_string());
+        }
+    }
     if fixtures_path.is_some() && json_fixtures_path.is_some() {
         return Err("cannot combine --fixtures and --json-fixtures".to_string());
     }
@@ -218,7 +344,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if plan_path.is_some() && !matches!(cmd.as_str(), "check" | "inspect" | "run") {
         return Err("--plan is only valid with 'check', 'inspect', or 'run'".to_string());
     }
-    if !random_manifests && manifest_path.is_none() {
+    if !random_manifests && cmd != "check-drift" && manifest_path.is_none() {
         return Err(
             "missing required --manifest <host.toml> (default-deny: host capability manifest is mandatory)"
                 .to_string(),
@@ -262,6 +388,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         json_fixtures_path,
         allow_request_fixtures,
         scan_public_egress_secrets,
+        max_session_public_bytes,
+        max_session_public_calls,
+        deny_if_session_untrusted,
+        baseline_path,
+        candidate_path,
+        tools_baseline_path,
+        tools_candidate_path,
+        strict,
         out_path,
         seed,
         cases,
@@ -277,6 +411,20 @@ fn emit_error_and_exit(diag: &Diagnostic, format: OutputFormat) -> ! {
         OutputFormat::Json => println!("{}", diag.to_json()),
     }
     process::exit(1);
+}
+
+fn build_session_policy(cli: &CliArgs) -> SessionPolicy {
+    let mut policy = SessionPolicy::new();
+    if let Some(b) = cli.max_session_public_bytes {
+        policy = policy.with_max_session_public_bytes(b);
+    }
+    if let Some(c) = cli.max_session_public_calls {
+        policy = policy.with_max_session_public_calls(c);
+    }
+    for sink in &cli.deny_if_session_untrusted {
+        policy = policy.with_deny_if_session_untrusted(sink.clone());
+    }
+    policy
 }
 
 fn load_optional_fixtures(
@@ -323,6 +471,70 @@ pub fn run() {
             process::exit(1);
         }
     };
+
+    if cli.cmd == "check-drift" {
+        if let (Some(bpath), Some(cpath)) = (&cli.baseline_path, &cli.candidate_path) {
+            let bsrc = match fs::read_to_string(bpath) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to read baseline manifest '{}': {}", bpath, e);
+                    process::exit(1);
+                }
+            };
+            let csrc = match fs::read_to_string(cpath) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to read candidate manifest '{}': {}", cpath, e);
+                    process::exit(1);
+                }
+            };
+            let base = match parse_manifest(&bsrc) {
+                Ok(m) => m,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            };
+            let cand = match parse_manifest(&csrc) {
+                Ok(m) => m,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            };
+            let report = check_manifest_drift(&base, &cand);
+            match cli.format {
+                OutputFormat::Text => println!("{}", report.to_text(cli.strict)),
+                OutputFormat::Json => println!("{}", report.to_json(cli.strict)),
+            }
+            if !report.is_ok(cli.strict) {
+                process::exit(1);
+            }
+            return;
+        }
+        let bpath = cli.tools_baseline_path.as_ref().unwrap();
+        let cpath = cli.tools_candidate_path.as_ref().unwrap();
+        let bsrc = match fs::read_to_string(bpath) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read tools baseline '{}': {}", bpath, e);
+                process::exit(1);
+            }
+        };
+        let csrc = match fs::read_to_string(cpath) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read tools candidate '{}': {}", cpath, e);
+                process::exit(1);
+            }
+        };
+        let report = match check_mcp_tools_drift(&bsrc, &csrc) {
+            Ok(r) => r,
+            Err(diag) => emit_error_and_exit(&diag, cli.format),
+        };
+        match cli.format {
+            OutputFormat::Text => println!("{}", report.to_text(cli.strict)),
+            OutputFormat::Json => println!("{}", report.to_json(cli.strict)),
+        }
+        if !report.is_ok(cli.strict) {
+            process::exit(1);
+        }
+        return;
+    }
 
     if cli.cmd == "fuzz" {
         let report = if cli.random_manifests {
@@ -431,6 +643,8 @@ pub fn run() {
         let options = McpOptions::new()
             .with_allow_request_fixtures(cli.allow_request_fixtures)
             .with_scan_public_egress_secrets(cli.scan_public_egress_secrets);
+        let session_policy = build_session_policy(&cli);
+        let mut session_state = SessionState::new();
         let stdin = io::stdin();
         let stdout = io::stdout();
         let mut out = stdout.lock();
@@ -446,7 +660,18 @@ pub fn run() {
             if trimmed.is_empty() {
                 continue;
             }
-            let resp = handle_mcp_request_with_options(trimmed, &manifest, default_fixtures.as_ref(), &options);
+            let resp = if session_policy.is_active() {
+                handle_mcp_request_with_session(
+                    trimmed,
+                    &manifest,
+                    default_fixtures.as_ref(),
+                    &options,
+                    &session_policy,
+                    &mut session_state,
+                )
+            } else {
+                handle_mcp_request_with_options(trimmed, &manifest, default_fixtures.as_ref(), &options)
+            };
             if let Err(e) = writeln!(out, "{}", resp) {
                 eprintln!("error: failed writing stdout: {}", e);
                 process::exit(1);
@@ -659,7 +884,27 @@ pub fn run() {
             cli.format,
         )
         .expect("run subcommand requires fixtures");
-        let transcript = if cli.scan_public_egress_secrets {
+        let session_policy = build_session_policy(&cli);
+        let transcript = if session_policy.is_active() {
+            let manifest = match parse_manifest(&manifest_src) {
+                Ok(m) => m,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            };
+            let opts = ExecOptions::new()
+                .with_scan_public_egress_secrets(cli.scan_public_egress_secrets);
+            let mut session_state = SessionState::new();
+            match execute_mock_with_session(
+                &checked,
+                &fixtures,
+                &manifest,
+                &opts,
+                &session_policy,
+                &mut session_state,
+            ) {
+                Ok(t) => t,
+                Err(diag) => emit_error_and_exit(&diag, cli.format),
+            }
+        } else if cli.scan_public_egress_secrets {
             let manifest = match parse_manifest(&manifest_src) {
                 Ok(m) => m,
                 Err(diag) => emit_error_and_exit(&diag, cli.format),

@@ -1,6 +1,6 @@
 [package]
 name = "zir-agent"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Zero-dependency Rust library, CLI, and stateless MCP 2026-07-28 JSON-RPC policy gate for 2-axis IFC SSA verification with structured pc-taint, bounded @for_each lists, strict RFC 8259 JSON plans, deterministic repair, safe-default manifest synthesis, zero-allocation secret scanning, host-owned 3-lock SessionState, manifest/MCP check-drift, randomized-manifest fuzzing, and 25 Kani symbolic proofs"
 license = "MIT OR Apache-2.0"

@@ -3,6 +3,17 @@
 All notable changes to `zir-agent` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `v1.0.0`.
 
+## [1.3.0] - 2026-12-20
+
+Zero-core-code minor release adding a thin, zero-dependency outer stdio MCP/proxy adapter (`adapters/zir_mcp_proxy.py`), desktop client integration guides (`docs/MCP_CLIENTS.md`), and two Bucket-2 red-team regression fixtures. `src/`, all 25 Kani `0.68.0` symbolic proofs, and the frozen `schemas/zir-plan-v1.schema.json` wire contract remain completely untouched.
+
+### Added
+- **Thin outer stdio MCP/proxy adapter (`adapters/zir_mcp_proxy.py`, `adapters/test_zir_mcp_proxy.py`):**
+  - Single-file, zero-dependency Python 3 stdlib script (MIT-licensed) bridging dual-era MCP handshakes (`2025-11-25` `initialize` / silent `notifications/*` / `ping` and `2026-07-28` `server/discover`) while delegating all policy and 3-lock `SessionState` enforcement to a persistent `zir-agent mcp-stdio` child process.
+  - Upstream `tools/list` rug-pull pinning via `zir-agent check-drift --tools-baseline ...` (`E_DRIFT_TOOL_CHANGED` fail-closed), host-owned JSONL audit logging (`--audit-log`), client-error local-path sanitization, and clean `0` exit on early `stdin` EOF.
+- **Desktop MCP client guide (`docs/MCP_CLIENTS.md`):** Copy-paste configurations for Claude Desktop, Cursor, Claude Code, and upstream rug-pull pinning.
+- **Bucket-2 red-team regression fixtures (`examples/fixtures_redteam_unicode.toml`, `examples/fixtures_redteam_markdown.toml`):** CI-verified tests for invisible Unicode zero-width smuggling (`domain_allowlist` -> `E_RUNTIME_VALIDATE`) and Markdown image-URL exfiltration smuggling (`--max-session-public-bytes` -> `E_SESSION_PUBLIC_BYTES_EXCEEDED`).
+
 ## [1.2.0] - 2026-12-20
 
 Strictly additive minor release adding a host-owned, non-serialized 3-lock `SessionState`, dual-mode `check-drift` (manifest polarity + MCP `tools/list` rug-pull detection), and 4 new exhaustive Kani `0.68.0` symbolic proofs (21 -> 25). All frozen `1.x` types (`HostManifest`, `CapSpec`, `ExecOptions`, `McpConfig`, `McpOptions`, `schemas/zir-plan-v1.schema.json`) and APIs remain untouched and backwards-compatible.

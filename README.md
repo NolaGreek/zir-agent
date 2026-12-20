@@ -13,10 +13,10 @@ Download a pre-built archive for Linux (`x86_64`), macOS (`aarch64` / `x86_64`),
 
 ```bash
 # Example: Linux x86_64 (swap target for aarch64-apple-darwin or x86_64-apple-darwin)
-curl -fsSLO https://github.com/NolaGreek/zir-agent/releases/download/v1.2.0/zir-agent-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
-curl -fsSLO https://github.com/NolaGreek/zir-agent/releases/download/v1.2.0/SHA256SUMS
+curl -fsSLO https://github.com/NolaGreek/zir-agent/releases/download/v1.3.0/zir-agent-v1.3.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/NolaGreek/zir-agent/releases/download/v1.3.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS   # on macOS: grep aarch64-apple-darwin SHA256SUMS | shasum -a 256 -c -
-tar -xzf zir-agent-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf zir-agent-v1.3.0-x86_64-unknown-linux-gnu.tar.gz
 
 # Verify a valid plan (exit 0) and confirm an unsafe plan is blocked (exit 1)
 ./zir-agent check --plan templates/email_triage/allow.json --manifest templates/email_triage/host.toml
@@ -26,7 +26,7 @@ tar -xzf zir-agent-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
 > **Unsigned binary notice (macOS Gatekeeper / Windows SmartScreen) & Rust fallback:** Pre-built release binaries are currently unsigned, so macOS or Windows may prompt on first launch. If you have Rust installed, you can install directly from source (zero external crates) instead:
 >
 > ```bash
-> cargo install --git https://github.com/NolaGreek/zir-agent --tag v1.2.0
+> cargo install --git https://github.com/NolaGreek/zir-agent --tag v1.3.0
 > ```
 
 ### First Run & Starter Manifests (`templates/`)
@@ -42,7 +42,7 @@ Place `host.toml` in a **host-owned directory that the LLM cannot modify** (for 
 
 When your first custom plan gets rejected (for example `E_CAP_DENIED` against `templates/deny_all/host.toml`), uncomment or add only the specific `[caps."..."]` section your host permits with `max_uses >= 1`, then re-run `zir-agent check`. For LLM system-prompt snippets, `max_retries = 2` wrapper hygiene, frozen `--format json` schemas, and `schemas/zir-plan-v1.schema.json` provider compatibility, see [`docs/LLM_INTEGRATION.md`](docs/LLM_INTEGRATION.md).
 
-## Security Model & Verification Layers (v1.2.0)
+## Security Model & Verification Layers (v1.3.0)
 
 * **Single-Source-of-Truth JSON Tool-Plan Interface (`src/plan.rs`, `schemas/zir-plan-v1.schema.json`):**
   * Parses `schema_version: "zir-plan/v1"` plans exclusively via the strict RFC 8259 / I-JSON parser (`src/json.rs`) and compiles them straight into `ir::Program` so `checker::check_program` and `exec::execute_mock` remain the sole IFC core (zero duplicated policy logic).
@@ -56,12 +56,15 @@ When your first custom plan gets rejected (for example `E_CAP_DENIED` against `t
   * `synthesize_safe_manifest` preserves explicit host rules, defaults unconfigured discovered sources to `Private` + `Untrusted` (`max_uses = 1`), and keeps unconfigured outbound tools absent so default-deny `E_CAP_DENIED` fires (respecting source-vs-sink lattice polarity).
   * `scan_secrets_bytes` / `scan_secrets_str` provide zero-allocation detection for API-key prefixes (`sk-`, `ghp_`, `AKIA`, `xoxb-`), boundary-checked `DDD-DD-DDDD` SSN patterns, and boundary-checked 13..=19 digit `LuhnCandidate` heuristics (explicitly documented as candidates).
   * Opt-in egress guarding via SemVer-safe `#[non_exhaustive]` `ExecOptions` / `McpOptions` (`execute_mock_with_options`, `handle_mcp_request_with_options`, CLI `--scan-public-egress-secrets`) scans **only `Public` outbound tool arguments** (`E_RUNTIME_SECRET_EGRESS`), skipping `Private` arguments to avoid termination side channels and never lowering `Private -> Public`.
-* **Host-Owned, Non-Serialized 3-Lock `SessionState` (`v1.2.0`, `src/session.rs`):**
+* **Host-Owned, Non-Serialized 3-Lock `SessionState` (`v1.3.0`, `src/session.rs`):**
   * Enforces cumulative `Public` egress byte caps (`--max-session-public-bytes` / `E_SESSION_PUBLIC_BYTES_EXCEEDED`), cumulative `Public`-effect call caps (`--max-session-public-calls` / `E_SESSION_PUBLIC_CALLS_EXCEEDED`), and per-sink untrusted-session blocking (`--deny-if-session-untrusted <cap.tool>` / `E_SESSION_UNTRUSTED_SINK`) via `SessionPolicy`, `SessionState`, `execute_mock_with_session`, and `handle_mcp_request_with_session`.
   * Strictly host-owned and non-serialized (no JSON import/export, never exposed or resettable via MCP/`_meta`). Executes turns transactionally (rolling back byte/call budgets on error) while monotonically latching `untrusted_seen` even on failed turns (closing error-echo taint escapes), and exempts all-`Private` sinks from Public budgets.
-* **Policy & MCP Rug-Pull Drift Checker (`v1.2.0`, `src/drift.rs`, `zir-agent check-drift`):**
+* **Policy & MCP Rug-Pull Drift Checker (`v1.3.0`, `src/drift.rs`, `zir-agent check-drift`):**
   * **Mode A (Manifest Policy Drift):** `zir-agent check-drift --baseline <old_host.toml> --candidate <new_host.toml> [--strict]` enforces exact source-vs-sink 2-axis lattice polarity (`E_DRIFT_EXPANSION` on relaxed sources/sinks, added tools/policies, or raised budgets; tightenings pass by default and fail under `--strict` with `E_DRIFT_STRICT`).
   * **Mode B (MCP `tools/list` Rug-Pull Drift):** `zir-agent check-drift --tools-baseline <old_tools.json> --tools-candidate <new_tools.json> [--strict]` parses strictly via `src/json.rs` and compares every tool field (`description`, `title`, `inputSchema`, `outputSchema`, `annotations`) using exact structural `JsonValue` equality (`E_DRIFT_TOOL_CHANGED`).
+* **Thin Outer Stdio MCP/Proxy Adapter (`v1.3.0`, `adapters/zir_mcp_proxy.py`, `docs/MCP_CLIENTS.md`):**
+  * Single-file, zero-dependency Python 3 stdlib adapter (MIT-licensed) bridging legacy `2025-11-25` desktop clients (Claude Desktop, Cursor, Claude Code) and `2026-07-28` (`server/discover`), swallowing silent `notifications/*`, exiting `0` cleanly on early `stdin` EOF, and keeping `zir-agent`'s frozen `1.x` Rust core and 3-lock `SessionState` intact in a persistent `zir-agent mcp-stdio` child process.
+  * Supports upstream `tools/list` rug-pull pinning via `zir-agent check-drift` (`--tools-baseline`), structured JSONL audit logging (`--audit-log`), and client-error path sanitization.
 * **Embeddable Rust Library API (`src/lib.rs`, `tests/library_api.rs`):** Exports `verify_source`, `verify_json_plan`, `parse_json_plan`, `ir_to_json_plan`, `parse_json_fixtures`, `handle_mcp_request`, `handle_mcp_request_with_options`, `McpConfig`, `McpOptions`, `execute_mock`, `execute_mock_with_options`, `ExecOptions`, `synthesize_safe_manifest`, `scan_secrets_bytes`, `repair_source`, `parse_json`, `parse_manifest`, `parse_fixtures`, `run_fuzz`, `run_fuzz_random_manifests`, `run_plan_parity_check`, and `run_bench`, with warning-free rustdoc and executable doctests.
 * **Two-Axis IFC Lattice + Structured `pc` Taint (`@if_eq` & Bounded `@for_each`):**
   * **Confidentiality:** `Public < Private`; **Integrity:** `Trusted < Untrusted`; strict delimited-release declassification (`E_DECLASSIFY_DENIED`, no list-level `@redact`).
@@ -120,7 +123,7 @@ cargo run --release -- check-drift --baseline examples/host.toml --candidate exa
 cargo kani --lib --output-format terse
 ```
 
-## Explicit v1.2.0 Scope Boundary & Honest Limitations
+## Explicit v1.3.0 Scope Boundary & Honest Limitations
 
 * **Offline stateless policy gate only:** Provides embeddable Rust library `zir_agent`, strict JSON tool plans (`zir-plan/v1`), and newline-delimited MCP `2026-07-28` stdio JSON-RPC 2.0. No HTTP server, network sockets, OAuth, or live upstream tool forwarding.
 * **Host-owned fixtures by default:** `zir.run_plan` refuses inline caller `"fixtures"` (`-32602`) unless explicitly enabled by the host via `--allow-request-fixtures`.

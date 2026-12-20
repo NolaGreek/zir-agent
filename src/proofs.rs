@@ -908,8 +908,12 @@ fn proof_tool_effect_confidentiality_public_accounting() {
     let is_pub = is_public_effect_min_conf(min_conf);
 
     match min_conf {
-        None | Some(Confidentiality::Public) => assert!(is_pub),
-        Some(Confidentiality::Private) => assert!(!is_pub),
+        None | Some(Confidentiality::Public) => {
+            assert!(is_pub);
+        }
+        Some(Confidentiality::Private) => {
+            assert!(!is_pub);
+        }
     }
 
     if min_conf == Some(Confidentiality::Private) {

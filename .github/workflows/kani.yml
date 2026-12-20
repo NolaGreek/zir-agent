@@ -15,6 +15,8 @@ on:
       - 'src/mcp.rs'
       - 'src/manifest.rs'
       - 'src/scanner.rs'
+      - 'src/session.rs'
+      - 'src/drift.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
   pull_request:
@@ -29,6 +31,8 @@ on:
       - 'src/mcp.rs'
       - 'src/manifest.rs'
       - 'src/scanner.rs'
+      - 'src/session.rs'
+      - 'src/drift.rs'
       - 'src/proofs.rs'
       - '.github/workflows/kani.yml'
 

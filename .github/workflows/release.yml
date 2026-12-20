@@ -1,0 +1,174 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version label for dry-run artifacts (e.g. v1.1.1)"
+        required: false
+        default: "dry-run"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross: false
+          - target: aarch64-apple-darwin
+            os: macos-26
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-26
+            archive_ext: tar.gz
+            bin_ext: ""
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: ".exe"
+            cross: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Show Rust toolchain version
+        run: rustc --version
+      - name: Compute release archive filename
+        id: meta
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${INPUT_TAG:-dry-run}"
+          fi
+          echo "archive_file=zir-agent-${VERSION}-${TARGET}.${ARCHIVE_EXT}" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+      - name: Build release binary (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Smoke-test native Unix binary (allow + deny)
+        if: runner.os != 'Windows' && !matrix.cross
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/zir-agent"
+          "$BIN" check --plan examples/plan_triage.json --manifest examples/host.toml
+          "$BIN" check --plan examples/plan_triage.json --manifest examples/host.toml --format json
+          if "$BIN" check --plan examples/plan_bad_pc_conf.json --manifest examples/host.toml; then
+            echo "expected plan_bad_pc_conf.json to fail" >&2
+            exit 1
+          fi
+          "$BIN" check --plan templates/email_triage/allow.json --manifest templates/email_triage/host.toml
+          if "$BIN" check --plan templates/deny_all/deny.json --manifest templates/deny_all/host.toml; then
+            echo "expected templates/deny_all/deny.json to fail" >&2
+            exit 1
+          fi
+      - name: Verify cross-compiled macOS x86_64 binary architecture
+        if: matrix.cross
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/zir-agent"
+          test -x "$BIN"
+          file "$BIN"
+          file "$BIN" | grep -q "x86_64"
+      - name: Smoke-test native Windows binary (allow + deny)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target\${{ matrix.target }}\release\zir-agent.exe"
+          & $bin check --plan examples/plan_triage.json --manifest examples/host.toml
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & $bin check --plan examples/plan_triage.json --manifest examples/host.toml --format json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & $bin check --plan examples/plan_bad_pc_conf.json --manifest examples/host.toml
+          if ($LASTEXITCODE -eq 0) {
+            Write-Error "expected plan_bad_pc_conf.json to fail"
+            exit 1
+          }
+          & $bin check --plan templates/email_triage/allow.json --manifest templates/email_triage/host.toml
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & $bin check --plan templates/deny_all/deny.json --manifest templates/deny_all/host.toml
+          if ($LASTEXITCODE -eq 0) {
+            Write-Error "expected templates/deny_all/deny.json to fail"
+            exit 1
+          }
+      - name: Package Unix tar.gz archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/zir-agent" dist/stage/zir-agent
+          cp LICENSE-MIT LICENSE-APACHE dist/stage/
+          cp -R templates dist/stage/templates
+          tar -C dist/stage -czf "dist/${{ steps.meta.outputs.archive_file }}" zir-agent LICENSE-MIT LICENSE-APACHE templates
+      - name: Package Windows zip archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\zir-agent.exe" dist\stage\zir-agent.exe
+          Copy-Item LICENSE-MIT, LICENSE-APACHE dist\stage\
+          Copy-Item -Recurse templates dist\stage\templates
+          Compress-Archive -Path dist\stage\* -DestinationPath "dist\${{ steps.meta.outputs.archive_file }}" -Force
+      - name: Upload single-file release archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ steps.meta.outputs.archive_file }}
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all 4 platform archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate and verify SHA256SUMS
+        shell: bash
+        run: |
+          cd dist
+          ls -la
+          sha256sum zir-agent-* | sort -k 2 > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+          sha256sum -c SHA256SUMS
+      - name: Publish GitHub Release with binaries and SHA256SUMS
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          working_directory: dist
+          files: |
+            zir-agent-*.tar.gz
+            zir-agent-*.zip
+            SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true

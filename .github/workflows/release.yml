@@ -172,4 +172,3 @@ jobs:
             zir-agent-*.zip
             SHA256SUMS
           fail_on_unmatched_files: true
-          generate_release_notes: true

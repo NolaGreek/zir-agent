@@ -115,6 +115,7 @@ jobs:
             Write-Error "expected templates/deny_all/deny.json to fail"
             exit 1
           }
+          exit 0
       - name: Package Unix tar.gz archive
         if: runner.os != 'Windows'
         shell: bash

@@ -118,6 +118,30 @@ jobs:
           grep -q '"id":6,"error":{"code":-32602' /tmp/mcp_out.jsonl
           grep -q '"id":null,"error":{"code":-32600' /tmp/mcp_out.jsonl
           grep -q '"id":null,"error":{"code":-32700' /tmp/mcp_out.jsonl
+      - name: Verify starter templates (4 host.toml manifests + paired allow/deny plans)
+        run: |
+          cargo run --release -- check --plan templates/email_triage/allow.json --manifest templates/email_triage/host.toml
+          cargo run --release -- check --plan templates/email_triage/allow.json --manifest templates/email_triage/host.toml --format json
+          ! cargo run --release -- check --plan templates/email_triage/deny.json --manifest templates/email_triage/host.toml
+          OUT=$(cargo run --release -- check --plan templates/email_triage/deny.json --manifest templates/email_triage/host.toml --format json || true)
+          echo "$OUT" | grep -q '"code":"E_INTEG_VIOLATION"'
+          echo "$OUT" | grep -q '"repair":{"action":"insert_before_call"'
+          cargo run --release -- check --plan templates/local_file_reader/allow.json --manifest templates/local_file_reader/host.toml
+          cargo run --release -- check --plan templates/local_file_reader/allow.json --manifest templates/local_file_reader/host.toml --format json
+          ! cargo run --release -- check --plan templates/local_file_reader/deny.json --manifest templates/local_file_reader/host.toml
+          OUT=$(cargo run --release -- check --plan templates/local_file_reader/deny.json --manifest templates/local_file_reader/host.toml --format json || true)
+          echo "$OUT" | grep -q '"code":"E_CONF_LEAK"'
+          echo "$OUT" | grep -q '"repair":null'
+          cargo run --release -- check --plan templates/reply_only/allow.json --manifest templates/reply_only/host.toml
+          cargo run --release -- check --plan templates/reply_only/allow.json --manifest templates/reply_only/host.toml --format json
+          ! cargo run --release -- check --plan templates/reply_only/deny.json --manifest templates/reply_only/host.toml
+          OUT=$(cargo run --release -- check --plan templates/reply_only/deny.json --manifest templates/reply_only/host.toml --format json || true)
+          echo "$OUT" | grep -q '"code":"E_CAP_EXHAUSTED"'
+          echo "$OUT" | grep -q '"repair":null'
+          ! cargo run --release -- check --plan templates/deny_all/deny.json --manifest templates/deny_all/host.toml
+          OUT=$(cargo run --release -- check --plan templates/deny_all/deny.json --manifest templates/deny_all/host.toml --format json || true)
+          echo "$OUT" | grep -q '"code":"E_CAP_DENIED"'
+          echo "$OUT" | grep -q '"repair":null'
       - name: Verify opt-in Public-argument egress secret scanner (--scan-public-egress-secrets)
         run: |
           cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --scan-public-egress-secrets

@@ -7,6 +7,11 @@ Zero-dependency Rust **library (`zir_agent`), CLI (`zir-agent`), strict JSON too
 
 Built as an isolated sibling repository to [`pipeseal` v0.4.0](https://github.com/NolaGreek/pipeseal) and [`pipeseal-zir` v0.6.0](https://github.com/NolaGreek/pipeseal-zir), providing a **deterministic policy-enforcement boundary** against the prompt-injection "lethal trifecta" (untrusted input + private data + external tool calls). If your host-owned `host.toml` forbids a data flow or capability, `zir-agent` rejects the plan before any tool executes; security still depends on keeping `host.toml` tight rather than granting wide-open outbound permissions.
 
+> **Ecosystem Overview**
+> - **[`pipeseal`](https://github.com/NolaGreek/pipeseal) (`v0.4.0`):** User-facing Python-syntax DSL for ML inference pipelines (compiles via `pipeseal-zir`).
+> - **[`pipeseal-zir`](https://github.com/NolaGreek/pipeseal-zir) (`v0.6.0`):** Zero-dependency Rust SSA compiler, static verifier, Kani-proved core, and 4-target code generator powering `pipeseal`.
+> - **[`zir-agent`](https://github.com/NolaGreek/zir-agent) (`v1.3.0`):** Independent, standalone AI-agent 2-axis IFC security gate, 3-lock `SessionState`, and MCP policy proxy built with the same formal-verification approach.
+
 ## 30-Second Quickstart (Pre-Built Binaries)
 
 Download a pre-built archive for Linux (`x86_64`), macOS (`aarch64` / `x86_64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/NolaGreek/zir-agent/releases/latest) along with `SHA256SUMS`. Each archive bundles the standalone `zir-agent` binary, licenses, and `templates/` so you can run the check immediately without cloning the repo or installing Rust:

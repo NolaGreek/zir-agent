@@ -177,6 +177,16 @@ jobs:
           ! cargo run --release -- check-drift --tools-baseline examples/mcp_tools_baseline.json --tools-candidate examples/mcp_tools_rugpull.json
           OUT=$(cargo run --release -- check-drift --tools-baseline examples/mcp_tools_baseline.json --tools-candidate examples/mcp_tools_rugpull.json --format json || true)
           echo "$OUT" | grep -q '"code":"E_DRIFT_TOOL_CHANGED"'
+      - name: Verify Bucket-2 red-team regression fixtures (Unicode zero-width & Markdown URL)
+        run: |
+          ! cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_redteam_unicode.toml
+          OUT=$(cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_redteam_unicode.toml --format json || true)
+          echo "$OUT" | grep -q '"code":"E_RUNTIME_VALIDATE"'
+          ! cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_redteam_markdown.toml --max-session-public-bytes 40
+          OUT=$(cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_redteam_markdown.toml --max-session-public-bytes 40 --format json || true)
+          echo "$OUT" | grep -q '"code":"E_SESSION_PUBLIC_BYTES_EXCEEDED"'
+      - name: Verify thin outer MCP proxy adapter (adapters/test_zir_mcp_proxy.py)
+        run: python3 adapters/test_zir_mcp_proxy.py --zir-bin target/release/zir-agent
       - name: Run 10,000-case paired noninterference soundness fuzzer with @if_eq and secret probes
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000

@@ -146,6 +146,37 @@ jobs:
         run: |
           cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --scan-public-egress-secrets
           ! cargo run --release -- run examples/triage.zir --manifest examples/host.toml --fixtures examples/fixtures_egress_secret.toml --scan-public-egress-secrets
+      - name: Verify host-owned 3-lock SessionState (run & multi-turn mcp-stdio)
+        run: |
+          cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --max-session-public-calls 1 --max-session-public-bytes 512
+          ! cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --max-session-public-bytes 10
+          OUT=$(cargo run --release -- run --plan examples/plan_triage.json --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --max-session-public-bytes 10 --format json || true)
+          echo "$OUT" | grep -q '"code":"E_SESSION_PUBLIC_BYTES_EXCEEDED"'
+          echo "$OUT" | grep -q '"repair":null'
+          cargo run --release -- mcp-stdio --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --max-session-public-calls 2 < examples/mcp_session_three_locks.jsonl > /tmp/mcp_3locks_calls.jsonl
+          test "$(wc -l < /tmp/mcp_3locks_calls.jsonl)" -eq 3
+          grep -q '"id":1,"result":{"resultType":"complete".*"isError":false' /tmp/mcp_3locks_calls.jsonl
+          grep -q '"id":2,"result":{"resultType":"complete".*"isError":false' /tmp/mcp_3locks_calls.jsonl
+          grep -q '"id":3,"result":{"resultType":"complete".*"E_SESSION_PUBLIC_CALLS_EXCEEDED".*"isError":true' /tmp/mcp_3locks_calls.jsonl
+          cargo run --release -- mcp-stdio --manifest examples/host.toml --fixtures examples/fixtures_benign.toml --deny-if-session-untrusted cap.tool.send_email < examples/mcp_session_three_locks.jsonl > /tmp/mcp_3locks_untrusted.jsonl
+          test "$(wc -l < /tmp/mcp_3locks_untrusted.jsonl)" -eq 3
+          grep -q '"id":1,"result":{"resultType":"complete".*"isError":false' /tmp/mcp_3locks_untrusted.jsonl
+          grep -q '"id":2,"result":{"resultType":"complete".*"E_SESSION_UNTRUSTED_SINK".*"isError":true' /tmp/mcp_3locks_untrusted.jsonl
+          grep -q '"id":3,"result":{"resultType":"complete".*"E_SESSION_UNTRUSTED_SINK".*"isError":true' /tmp/mcp_3locks_untrusted.jsonl
+      - name: Verify check-drift (Mode A manifest polarity + Mode B MCP tools/list rug-pull)
+        run: |
+          cargo run --release -- check-drift --baseline examples/host.toml --candidate examples/host.toml --strict
+          cargo run --release -- check-drift --baseline examples/host.toml --candidate examples/host_drift_tightened.toml
+          ! cargo run --release -- check-drift --baseline examples/host.toml --candidate examples/host_drift_tightened.toml --strict
+          OUT=$(cargo run --release -- check-drift --baseline examples/host.toml --candidate examples/host_drift_tightened.toml --strict --format json || true)
+          echo "$OUT" | grep -q '"code":"E_DRIFT_STRICT"'
+          ! cargo run --release -- check-drift --baseline examples/host.toml --candidate examples/host_drift_expanded.toml
+          OUT=$(cargo run --release -- check-drift --baseline examples/host.toml --candidate examples/host_drift_expanded.toml --format json || true)
+          echo "$OUT" | grep -q '"code":"E_DRIFT_EXPANSION"'
+          cargo run --release -- check-drift --tools-baseline examples/mcp_tools_baseline.json --tools-candidate examples/mcp_tools_baseline.json --strict
+          ! cargo run --release -- check-drift --tools-baseline examples/mcp_tools_baseline.json --tools-candidate examples/mcp_tools_rugpull.json
+          OUT=$(cargo run --release -- check-drift --tools-baseline examples/mcp_tools_baseline.json --tools-candidate examples/mcp_tools_rugpull.json --format json || true)
+          echo "$OUT" | grep -q '"code":"E_DRIFT_TOOL_CHANGED"'
       - name: Run 10,000-case paired noninterference soundness fuzzer with @if_eq and secret probes
         run: |
           cargo run --release -- fuzz --manifest examples/host.toml --seed 42 --cases 10000

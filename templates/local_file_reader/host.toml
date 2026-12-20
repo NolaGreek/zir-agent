@@ -1,0 +1,18 @@
+# Starter Policy: Local File Reader (No External Network Tools)
+# - Local file records are Private + Untrusted
+# - Only a local display sink is granted (zir-agent requires >= 1 @call; zero network tools exist here)
+# - Only explicitly projected fields (`doc_type`, `excerpt`) may cross Private -> Public
+
+[caps."cap.src.local_doc"]
+kind = "source"
+type = "Record"
+confidentiality = "Private"
+integrity = "Untrusted"
+max_uses = 1
+
+[caps."cap.tool.display_summary"]
+kind = "tool"
+args = ["doc_type:Str:Public:Trusted", "excerpt:Str:Public:Untrusted"]
+allowed_redactors = ["keep_fields(doc_type,excerpt)"]
+allowed_validators = ["enum(report,notes,memo)"]
+max_uses = 1

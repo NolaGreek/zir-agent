@@ -3,6 +3,23 @@
 All notable changes to `zir-agent` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `v1.0.0`.
 
+## [1.1.1] - 2026-12-20
+
+Zero-core-code patch release adding automated multi-OS release binaries, verified starter policy templates, and LLM integration documentation while leaving `src/` and the frozen `schemas/zir-plan-v1.schema.json` wire contract untouched.
+
+### Added
+- **Multi-OS GitHub Release workflow (`.github/workflows/release.yml`):** Tag-triggered (`v*`) and `workflow_dispatch`-testable 4-target build matrix (`x86_64-unknown-linux-gnu` on `ubuntu-latest`, `aarch64-apple-darwin` + cross-compiled `x86_64-apple-darwin` on `macos-26`, and `x86_64-pc-windows-msvc` on `windows-latest`) with native allow/deny smoke tests, `SHA256SUMS`, `actions/upload-artifact@v7` (`archive: false`), `actions/download-artifact@v8`, and `softprops/action-gh-release@v3`.
+- **4 CI-verified starter policy templates (`templates/`):**
+  - `templates/email_triage/{host.toml,allow.json,deny.json}` (`deny.json` -> `E_INTEG_VIOLATION` with `repair` hint)
+  - `templates/local_file_reader/{host.toml,allow.json,deny.json}` (`deny.json` -> `E_CONF_LEAK`, `repair: null`)
+  - `templates/reply_only/{host.toml,allow.json,deny.json}` (`deny.json` -> `E_CAP_EXHAUSTED`, `repair: null`)
+  - `templates/deny_all/{host.toml,deny.json}` (empty default-deny baseline -> `E_CAP_DENIED`, `repair: null`)
+- **LLM integration guide (`docs/LLM_INTEGRATION.md`):** Copy-paste `zir-plan/v1` system-prompt snippet, outer-wrapper hygiene (`stop_reason` / `refusal` / `max_tokens` checks, Markdown-fence stripping, hard `max_retries = 2` ceiling), frozen `--format json` contract, retryable vs. hard-policy-denial table, and honest `schemas/zir-plan-v1.schema.json` provider compatibility guidance.
+- **Starter-template regression step in `.github/workflows/ci.yml`:** Verifies all 4 `templates/` manifests and paired allow/deny plans (exact `code` and `repair` presence) on every CI run.
+
+### Changed
+- **`README.md`:** Added a top-of-page 30-second pre-built binary Quickstart with `SHA256SUMS` verification, unsigned-binary notice + `cargo install --git ... --tag v1.1.1` fallback, starter-template table, deterministic policy-enforcement boundary framing, and updated sibling links to `pipeseal` v0.4.0 and `pipeseal-zir` v0.6.0.
+
 ## [1.1.0] - 2026-12-16
 
 Strictly additive minor release preserving all frozen `v1.0.0` APIs, schemas, fuzzers, and 18 prior Kani proofs.

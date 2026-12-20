@@ -1,0 +1,17 @@
+# Starter Policy: Minimal Reply / Summarize Only (Zero External Tools)
+# - Accepts a single Public + Untrusted user prompt string
+# - Allows at most one local `reply_user` call (no email, HTTP, or file tools granted)
+
+[caps."cap.src.user_prompt"]
+kind = "source"
+type = "Str"
+confidentiality = "Public"
+integrity = "Untrusted"
+max_uses = 1
+
+[caps."cap.tool.reply_user"]
+kind = "tool"
+args = ["text:Str:Public:Untrusted"]
+allowed_redactors = []
+allowed_validators = []
+max_uses = 1

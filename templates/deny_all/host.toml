@@ -1,0 +1,22 @@
+# Starter Policy: Default-Deny Baseline (Everything Blocked Until You Edit Me)
+#
+# zir-agent enforces default-deny capability security:
+#   - An empty manifest parses cleanly and rejects EVERY capability binding with `E_CAP_DENIED`.
+#   - `max_uses` must be >= 1 once a capability is declared (`max_uses = 0` is rejected with `E_MANIFEST`).
+#   - To disable a tool, omit its `[caps."..."]` section instead of setting `max_uses = 0`.
+#
+# Uncomment and tighten only the capabilities your host explicitly permits:
+#
+# [caps."cap.src.user_prompt"]
+# kind = "source"
+# type = "Str"
+# confidentiality = "Public"
+# integrity = "Untrusted"
+# max_uses = 1
+#
+# [caps."cap.tool.reply_user"]
+# kind = "tool"
+# args = ["text:Str:Public:Untrusted"]
+# allowed_redactors = []
+# allowed_validators = []
+# max_uses = 1

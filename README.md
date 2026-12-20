@@ -5,7 +5,42 @@
 
 Zero-dependency Rust **library (`zir_agent`), CLI (`zir-agent`), strict JSON tool-plan compiler (`zir-plan/v1`), and stateless MCP `2026-07-28` JSON-RPC 2.0 policy gate** for 2-axis Information-Flow Control (IFC) verification with structured `@if_eq / @else / @end`, fixed-capacity `List<Record>` and bounded `@for_each` iteration, program-counter (`pc`) taint, strict RFC 8259 / I-JSON parsing, deterministic self-repair, randomized differential fuzzing, and 21 Kani `0.68.0` symbolic proofs.
 
-Built as an isolated sibling repository to [`pipeseal` v0.1.2](https://github.com/NolaGreek/pipeseal) and [`pipeseal-zir` v0.2.0](https://github.com/NolaGreek/pipeseal-zir), applying default-deny capability security and deterministic taint tracking to the prompt-injection "lethal trifecta" (untrusted input + private data + external tool calls).
+Built as an isolated sibling repository to [`pipeseal` v0.4.0](https://github.com/NolaGreek/pipeseal) and [`pipeseal-zir` v0.6.0](https://github.com/NolaGreek/pipeseal-zir), providing a **deterministic policy-enforcement boundary** against the prompt-injection "lethal trifecta" (untrusted input + private data + external tool calls). If your host-owned `host.toml` forbids a data flow or capability, `zir-agent` rejects the plan before any tool executes; security still depends on keeping `host.toml` tight rather than granting wide-open outbound permissions.
+
+## 30-Second Quickstart (Pre-Built Binaries)
+
+Download a pre-built archive for Linux (`x86_64`), macOS (`aarch64` / `x86_64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/NolaGreek/zir-agent/releases/latest) along with `SHA256SUMS`. Each archive bundles the standalone `zir-agent` binary, licenses, and `templates/` so you can run the check immediately without cloning the repo or installing Rust:
+
+```bash
+# Example: Linux x86_64 (swap target for aarch64-apple-darwin or x86_64-apple-darwin)
+curl -fsSLO https://github.com/NolaGreek/zir-agent/releases/download/v1.1.1/zir-agent-v1.1.1-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/NolaGreek/zir-agent/releases/download/v1.1.1/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS   # on macOS: grep aarch64-apple-darwin SHA256SUMS | shasum -a 256 -c -
+tar -xzf zir-agent-v1.1.1-x86_64-unknown-linux-gnu.tar.gz
+
+# Verify a valid plan (exit 0) and confirm an unsafe plan is blocked (exit 1)
+./zir-agent check --plan templates/email_triage/allow.json --manifest templates/email_triage/host.toml
+./zir-agent check --plan templates/email_triage/deny.json --manifest templates/email_triage/host.toml --format json
+```
+
+> **Unsigned binary notice (macOS Gatekeeper / Windows SmartScreen) & Rust fallback:** Pre-built release binaries are currently unsigned, so macOS or Windows may prompt on first launch. If you have Rust installed, you can install directly from source (zero external crates) instead:
+>
+> ```bash
+> cargo install --git https://github.com/NolaGreek/zir-agent --tag v1.1.1
+> ```
+
+### First Run & Starter Manifests (`templates/`)
+
+Place `host.toml` in a **host-owned directory that the LLM cannot modify** (for example, `./policy/host.toml`), then gate every candidate plan with `zir-agent check --plan <plan.json> --manifest ./policy/host.toml --format json`. Four CI-verified starter policies with paired allow/deny plans live in `templates/`:
+
+| Template | Posture | `allow.json` | `deny.json` Rejection |
+| :--- | :--- | :--- | :--- |
+| `templates/email_triage/` | Inbound email (`Untrusted`) + CRM (`Private`) -> allowlisted `send_email` | Passes (`0` violations) | `E_INTEG_VIOLATION` (unvalidated `reply_to`, includes `repair` hint) |
+| `templates/local_file_reader/` | Local file (`Private`/`Untrusted`) -> local `display_summary` (no network tools) | Passes (`0` violations) | `E_CONF_LEAK` (raw `secret_notes`, `repair: null`) |
+| `templates/reply_only/` | Single `user_prompt` -> single `reply_user` (`max_uses = 1`, no external tools) | Passes (`0` violations) | `E_CAP_EXHAUSTED` (second call exceeds budget, `repair: null`) |
+| `templates/deny_all/` | Empty default-deny manifest (blocks every capability until you edit it) | *(none — edit manifest first)* | `E_CAP_DENIED` (`repair: null`) |
+
+When your first custom plan gets rejected (for example `E_CAP_DENIED` against `templates/deny_all/host.toml`), uncomment or add only the specific `[caps."..."]` section your host permits with `max_uses >= 1`, then re-run `zir-agent check`. For LLM system-prompt snippets, `max_retries = 2` wrapper hygiene, frozen `--format json` schemas, and `schemas/zir-plan-v1.schema.json` provider compatibility, see [`docs/LLM_INTEGRATION.md`](docs/LLM_INTEGRATION.md).
 
 ## Security Model & Verification Layers (v1.1.0)
 
@@ -46,7 +81,7 @@ Starting at `v1.0.0`, `zir-agent` follows Semantic Versioning (`MAJOR.MINOR.PATC
   * Internal AST representation details, fuzzer generator distributions, and the internal JSON shape of `repair` payloads beyond the presence or absence of a repair hint (`repair != null` vs. `repair: null`).
 * **Additive minor versions (`1.y.0`):** Future minor releases may add new optional fields, new opt-in flags, or new MCP tools, but will not remove or change the meaning of any frozen item above.
 
-## Quick Start
+## Developer & Verification Commands
 
 ```bash
 # Run all 75 library unit tests, external integration tests, and executable doctests (warnings denied)

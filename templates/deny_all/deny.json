@@ -1,0 +1,32 @@
+{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$send": "cap.tool.send_email"
+  },
+  "steps": [
+    {
+      "op": "const",
+      "dst": "%0",
+      "value": "user@support.example.com"
+    },
+    {
+      "op": "const",
+      "dst": "%1",
+      "value": "Hello"
+    },
+    {
+      "op": "const",
+      "dst": "%2",
+      "value": "Test message"
+    },
+    {
+      "op": "call",
+      "cap": "$send",
+      "args": {
+        "to": "%0",
+        "subject": "%1",
+        "body": "%2"
+      }
+    }
+  ]
+}

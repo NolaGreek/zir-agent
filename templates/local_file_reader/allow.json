@@ -1,0 +1,46 @@
+{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$doc": "cap.src.local_doc",
+    "$display": "cap.tool.display_summary"
+  },
+  "steps": [
+    {
+      "op": "read",
+      "dst": "%0",
+      "cap": "$doc"
+    },
+    {
+      "op": "redact",
+      "dst": "%1",
+      "src": "%0",
+      "policy": "keep_fields(doc_type,excerpt)"
+    },
+    {
+      "op": "get",
+      "dst": "%2",
+      "src": "%1",
+      "field": "doc_type"
+    },
+    {
+      "op": "validate",
+      "dst": "%3",
+      "src": "%2",
+      "policy": "enum(report,notes,memo)"
+    },
+    {
+      "op": "get",
+      "dst": "%4",
+      "src": "%1",
+      "field": "excerpt"
+    },
+    {
+      "op": "call",
+      "cap": "$display",
+      "args": {
+        "doc_type": "%3",
+        "excerpt": "%4"
+      }
+    }
+  ]
+}

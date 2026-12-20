@@ -1,0 +1,36 @@
+{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$prompt": "cap.src.user_prompt",
+    "$reply": "cap.tool.reply_user"
+  },
+  "steps": [
+    {
+      "op": "read",
+      "dst": "%0",
+      "cap": "$prompt"
+    },
+    {
+      "op": "fmt",
+      "dst": "%1",
+      "template": "First reply: {0}",
+      "args": [
+        "%0"
+      ]
+    },
+    {
+      "op": "call",
+      "cap": "$reply",
+      "args": {
+        "text": "%1"
+      }
+    },
+    {
+      "op": "call",
+      "cap": "$reply",
+      "args": {
+        "text": "%1"
+      }
+    }
+  ]
+}

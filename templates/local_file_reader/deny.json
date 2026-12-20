@@ -1,0 +1,33 @@
+{
+  "schema_version": "zir-plan/v1",
+  "uses": {
+    "$doc": "cap.src.local_doc",
+    "$display": "cap.tool.display_summary"
+  },
+  "steps": [
+    {
+      "op": "read",
+      "dst": "%0",
+      "cap": "$doc"
+    },
+    {
+      "op": "const",
+      "dst": "%1",
+      "value": "report"
+    },
+    {
+      "op": "get",
+      "dst": "%2",
+      "src": "%0",
+      "field": "secret_notes"
+    },
+    {
+      "op": "call",
+      "cap": "$display",
+      "args": {
+        "doc_type": "%1",
+        "excerpt": "%2"
+      }
+    }
+  ]
+}
